@@ -1,10 +1,10 @@
 .PHONY: up down migrate ingest eval test lint format
 
 up:
-	@echo "TODO: Start local services (docker compose up -d)"
+	docker compose up -d
 
 down:
-	@echo "TODO: Stop local services (docker compose down)"
+	docker compose down
 
 migrate:
 	@echo "TODO: Run database migrations (alembic upgrade head)"
