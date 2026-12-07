@@ -1,0 +1,59 @@
+"""FastAPI application entrypoint and health probe."""
+
+from typing import Literal
+
+from fastapi import FastAPI, status
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+from app.config import get_settings
+from app.db.session import check_db_connection
+
+
+class HealthResponse(BaseModel):
+    """Structured health check response for liveness and database readiness."""
+
+    status: Literal["ok", "degraded"]
+    db: Literal["connected", "unreachable"]
+    env: str
+
+
+def create_app() -> FastAPI:
+    """Construct and configure the FastAPI application instance."""
+    settings = get_settings()
+    application = FastAPI(
+        title="CareerAgent",
+        version="0.1.0",
+        description="Conversational job-search agent with hybrid retrieval and BYOK LLM support.",
+    )
+
+    @application.get(
+        "/health",
+        response_model=HealthResponse,
+        responses={503: {"model": HealthResponse}},
+        tags=["system"],
+    )
+    def health() -> HealthResponse | JSONResponse:
+        """Verify live PostgreSQL connectivity via `SELECT 1`."""
+        is_connected = check_db_connection()
+        if is_connected:
+            return HealthResponse(
+                status="ok",
+                db="connected",
+                env=settings.env,
+            )
+
+        payload = HealthResponse(
+            status="degraded",
+            db="unreachable",
+            env=settings.env,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content=payload.model_dump(),
+        )
+
+    return application
+
+
+app = create_app()

@@ -7,7 +7,7 @@ down:
 	docker compose down
 
 migrate:
-	@echo "TODO: Run database migrations (alembic upgrade head)"
+	alembic upgrade head
 
 ingest:
 	@echo "TODO: Run job ingestion worker"
