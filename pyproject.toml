@@ -21,6 +21,7 @@ dependencies = [
     "beautifulsoup4",
     "structlog",
     "apscheduler",
+    "fastembed",
 ]
 
 [project.optional-dependencies]
