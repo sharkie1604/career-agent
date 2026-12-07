@@ -6,6 +6,7 @@ from fastapi import FastAPI, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from app.api.debug import router as debug_router
 from app.config import get_settings
 from app.db.session import check_db_connection
 
@@ -26,6 +27,10 @@ def create_app() -> FastAPI:
         version="0.1.0",
         description="Conversational job-search agent with hybrid retrieval and BYOK LLM support.",
     )
+    application.state.embedder = None
+
+    if settings.env != "production":
+        application.include_router(debug_router)
 
     @application.get(
         "/health",
