@@ -1,4 +1,4 @@
-.PHONY: up down migrate ingest eval test lint format
+.PHONY: up down migrate seed ingest eval test lint format
 
 up:
 	docker compose up -d
@@ -8,6 +8,9 @@ down:
 
 migrate:
 	alembic upgrade head
+
+seed:
+	python scripts/seed_companies.py
 
 ingest:
 	@echo "TODO: Run job ingestion worker"
