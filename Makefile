@@ -13,7 +13,7 @@ seed:
 	python scripts/seed_companies.py
 
 ingest:
-	python -m app.ingestion.sync --source greenhouse
+	python -m app.ingestion.sync --source all
 
 eval:
 	@echo "TODO: Run retrieval & agent evaluation suite"

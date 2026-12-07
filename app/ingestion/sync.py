@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -11,6 +12,7 @@ from sqlalchemy import Connection, Engine, text
 
 from app.db.session import get_engine
 from app.ingestion.adapters.greenhouse import GreenhouseAdapter
+from app.ingestion.adapters.lever import LeverAdapter
 from app.ingestion.normalize import CompanyRecord, NormalizedJob, SourceAdapter
 
 logger = structlog.get_logger(__name__)
@@ -307,7 +309,9 @@ def run_ingestion(
 
     summary = IngestionSummary(run_id=run_id, source=adapter.source)
 
-    for company in companies:
+    for idx, company in enumerate(companies):
+        if idx > 0:
+            time.sleep(0.05)
         board_started_at = datetime.now(UTC)
         try:
             raw_jobs = adapter.fetch_board(company)
@@ -371,22 +375,37 @@ def run_ingestion(
     return summary
 
 
-def _build_adapter(source: str) -> SourceAdapter:
-    if source == "greenhouse":
-        return GreenhouseAdapter()
-    raise ValueError(f"Unsupported ingestion source: {source}")
+def _build_adapters(source: str) -> list[SourceAdapter]:
+    registry: dict[str, type[GreenhouseAdapter] | type[LeverAdapter]] = {
+        "greenhouse": GreenhouseAdapter,
+        "lever": LeverAdapter,
+    }
+    if source == "all":
+        return [GreenhouseAdapter(), LeverAdapter()]
+    adapter_cls = registry.get(source)
+    if adapter_cls is None:
+        raise ValueError(f"Unsupported ingestion source: {source}")
+    return [adapter_cls()]
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for running incremental job ingestion."""
     parser = argparse.ArgumentParser(description="Run CareerAgent job ingestion sync.")
-    parser.add_argument("--source", default="greenhouse", choices=["greenhouse"])
+    parser.add_argument(
+        "--source",
+        default="all",
+        choices=["all", "greenhouse", "lever"],
+        help="Source adapter to sync (default: all).",
+    )
     parser.add_argument("--limit", type=int, default=None, help="Limit number of boards to sync.")
     args = parser.parse_args(argv)
 
-    adapter = _build_adapter(args.source)
-    summary = run_ingestion(adapter, limit=args.limit)
-    return 1 if summary.status == "failed" else 0
+    failed = False
+    for adapter in _build_adapters(args.source):
+        summary = run_ingestion(adapter, limit=args.limit)
+        if summary.status == "failed":
+            failed = True
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
