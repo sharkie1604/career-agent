@@ -1,0 +1,90 @@
+"""Pydantic schemas for golden evaluation queries and frozen job snapshots."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, Field, model_validator
+
+GOLDEN_CATEGORIES: tuple[str, ...] = (
+    "title_based",
+    "skills_based",
+    "vague",
+    "constraint_heavy",
+    "location_based",
+    "seniority_based",
+    "negation",
+    "misspelled_abbreviated",
+    "profile_conditioned",
+)
+
+GoldenCategory = Literal[
+    "title_based",
+    "skills_based",
+    "vague",
+    "constraint_heavy",
+    "location_based",
+    "seniority_based",
+    "negation",
+    "misspelled_abbreviated",
+    "profile_conditioned",
+]
+
+
+class GoldenQuery(BaseModel):
+    """Single golden evaluation query loaded from `evals/golden_queries.jsonl`."""
+
+    id: int = Field(..., ge=1)
+    query: str = Field(..., min_length=1)
+    category: GoldenCategory
+    split: Literal["dev", "held_out"] = "dev"
+    profile: dict[str, Any] | None = None
+    filters: dict[str, Any] | None = None
+    notes: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_profile_conditioned(self) -> GoldenQuery:
+        if self.category == "profile_conditioned" and not self.profile:
+            raise ValueError("profile_conditioned queries must include a non-empty profile payload")
+        return self
+
+
+class FrozenJobRecord(BaseModel):
+    """Reproducible frozen snapshot of an active job and its 768-dim embedding."""
+
+    id: UUID
+    source: str
+    external_id: str
+    company_id: int | None = None
+    company_name: str
+    title: str
+    description_text: str
+    location_raw: str | None = None
+    city: str | None = None
+    country: str | None = None
+    remote_type: str
+    employment_type: str
+    seniority: str
+    department: str | None = None
+    skills: list[str] = Field(default_factory=list)
+    salary_min: int | None = None
+    salary_max: int | None = None
+    salary_currency: str | None = None
+    apply_url: str | None = None
+    posted_at: datetime | None = None
+    content_hash: str | None = None
+    embedding_model: str
+    embedding: list[float]
+
+
+class SnapshotManifest(BaseModel):
+    """Metadata manifest describing a frozen evaluation job snapshot."""
+
+    created_at: datetime
+    git_sha: str | None = None
+    job_count: int = Field(..., ge=0)
+    golden_query_count: int = Field(..., ge=0)
+    embedding_model: str
+    embedding_dim: int = Field(..., gt=0)
