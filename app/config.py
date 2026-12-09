@@ -36,15 +36,18 @@ class Settings(BaseSettings):
         repr=False,
     )
 
-    # Embeddings
+    # Embeddings & offline reranking
     embedding_model: str = "BAAI/bge-base-en-v1.5"
     embedding_dim: int = Field(default=768, gt=0)
+    rerank_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
 
     # Auth
     jwt_secret: str = Field(default="change-me-local-dev-secret", repr=False)
 
     # Optional server-side LLM key (evals / fallback / capped demo only; chat uses BYOK)
     llm_api_key: str | None = Field(default=None, repr=False)
+    llm_base_url: str = "https://api.openai.com/v1/chat/completions"
+    llm_model: str = "gpt-4o-mini"
 
     # Optional job board ingestion credentials
     adzuna_app_id: str | None = None

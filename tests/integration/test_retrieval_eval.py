@@ -9,6 +9,7 @@ from sqlalchemy import text
 
 from app.db.session import get_engine
 from app.ingestion.embed import format_vector_literal
+from app.retrieval.rerank import CrossEncoderReranker, LLMListwiseReranker, RerankCache
 from evals.retrieval_eval import run_retrieval_eval
 
 TEST_MODEL = "test-eval-harness-model"
@@ -142,12 +143,22 @@ def test_retrieval_eval_computes_metrics_and_persists_eval_runs(tmp_path: Path) 
             )
 
         report_file = tmp_path / "baseline_ablation.md"
-        # Evaluate only against our 2 synthetic queries by temporarily querying them
-        # via run_retrieval_eval; note eval_queries also contains the 88 golden queries,
-        # so metrics cover the full table while our 2 synthetic queries validate human labels.
+        cache = RerankCache(tmp_path / "rerank_cache.jsonl")
+        mock_ce = CrossEncoderReranker(
+            model_name="mock-ce",
+            cache=cache,
+            scorer=lambda q, docs: [1.0 if "python" in d.lower() else 0.1 for d in docs],
+        )
+        mock_llm = LLMListwiseReranker(
+            model_name="mock-llm",
+            cache=cache,
+            client_fn=lambda _msgs: json.dumps({"rankings": []}),
+        )
         results = run_retrieval_eval(
             engine=engine,
             embedder=_EvalTestEmbedder(),
+            cross_encoder=mock_ce,
+            llm_reranker=mock_llm,
             split="all",
             labeler="human",
             report_path=report_file,
@@ -155,7 +166,7 @@ def test_retrieval_eval_computes_metrics_and_persists_eval_runs(tmp_path: Path) 
             expected_dim=768,
         )
 
-        assert len(results) == 5
+        assert len(results) == 7
         created_run_ids = [int(r["eval_run_id"]) for r in results]
 
         with engine.connect() as conn:
@@ -170,12 +181,14 @@ def test_retrieval_eval_computes_metrics_and_persists_eval_runs(tmp_path: Path) 
                 ),
                 {"ids": created_run_ids},
             ).fetchall()
-        assert len(db_runs) == 5
+        assert len(db_runs) == 7
         assert [r.name for r in db_runs] == [
             "baseline_fulltext_only",
             "baseline_vector_only",
             "baseline_hybrid_rrf",
             "baseline_hybrid_feature_scoring",
+            "baseline_hybrid_cross_encoder_rerank",
+            "baseline_hybrid_llm_rerank",
             "baseline_personalized_profile_conditioned",
         ]
         for r in db_runs:

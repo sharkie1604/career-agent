@@ -21,6 +21,7 @@ from app.db.session import get_engine
 from app.ingestion.embed import Embedder, FastEmbedder
 from app.retrieval.fulltext import search_fulltext
 from app.retrieval.fusion import hybrid_search
+from app.retrieval.rerank import CrossEncoderReranker, LLMListwiseReranker
 from app.retrieval.scoring import RankingContext, personalized_search
 from app.retrieval.vector import search_vector_by_text
 from evals.label import load_eval_queries_from_db, parse_hard_filters
@@ -41,6 +42,8 @@ VARIANTS: tuple[str, ...] = (
     "vector_only",
     "hybrid_rrf",
     "hybrid_feature_scoring",
+    "hybrid_cross_encoder_rerank",
+    "hybrid_llm_rerank",
     "personalized_profile_conditioned",
 )
 LABELER_PRIORITY: tuple[str, ...] = ("human", "llm", "heuristic")
@@ -200,6 +203,9 @@ def _run_variant_for_query(
     gq: GoldenQuery,
     embedder: Embedder,
     profile_vec_cache: dict[str, list[float]],
+    cross_encoder: CrossEncoderReranker | None = None,
+    llm_reranker: LLMListwiseReranker | None = None,
+    rerank_top_k: int = 25,
     limit: int = 50,
     rrf_k: int = 60,
     model_name: str | None = None,
@@ -252,6 +258,52 @@ def _run_variant_for_query(
             log_search=False,
         )
         ranked_ids = [h.job_id for h in scored_resp.results]
+    elif variant == "hybrid_cross_encoder_rerank":
+        if cross_encoder is None:
+            raise ValueError("cross_encoder is required for hybrid_cross_encoder_rerank")
+        scored_resp = personalized_search(
+            conn,
+            gq.query,
+            embedder,
+            filters=filters,
+            context=RankingContext(),
+            limit=limit,
+            pool_limit=100,
+            stage_limit=100,
+            rrf_k=rrf_k,
+            model_name=model_name,
+            expected_dim=expected_dim,
+            log_search=False,
+        )
+        reranked = cross_encoder.rerank(
+            gq.query,
+            scored_resp.results,
+            top_k=rerank_top_k,
+        )
+        ranked_ids = [h.job_id for h in reranked]
+    elif variant == "hybrid_llm_rerank":
+        if llm_reranker is None:
+            raise ValueError("llm_reranker is required for hybrid_llm_rerank")
+        scored_resp = personalized_search(
+            conn,
+            gq.query,
+            embedder,
+            filters=filters,
+            context=RankingContext(),
+            limit=limit,
+            pool_limit=100,
+            stage_limit=100,
+            rrf_k=rrf_k,
+            model_name=model_name,
+            expected_dim=expected_dim,
+            log_search=False,
+        )
+        reranked = llm_reranker.rerank(
+            gq.query,
+            scored_resp.results,
+            top_k=rerank_top_k,
+        )
+        ranked_ids = [h.job_id for h in reranked]
     elif variant == "personalized_profile_conditioned":
         ctx = build_ranking_context_from_profile(
             gq.profile,
@@ -287,6 +339,9 @@ def evaluate_variant(
     queries: list[GoldenQuery],
     relevance_by_query: dict[int, dict[UUID, int]],
     embedder: Embedder,
+    cross_encoder: CrossEncoderReranker | None = None,
+    llm_reranker: LLMListwiseReranker | None = None,
+    rerank_top_k: int = 25,
     rrf_k: int = 60,
     limit: int = 50,
     model_name: str | None = None,
@@ -303,6 +358,9 @@ def evaluate_variant(
             gq=gq,
             embedder=embedder,
             profile_vec_cache=profile_vec_cache,
+            cross_encoder=cross_encoder,
+            llm_reranker=llm_reranker,
+            rerank_top_k=rerank_top_k,
             limit=limit,
             rrf_k=rrf_k,
             model_name=model_name,
@@ -375,6 +433,7 @@ def render_ablation_markdown(
     labeler_counts: dict[str, int],
     dev_count: int,
     held_out_count: int,
+    skipped_notes: list[str] | None = None,
 ) -> str:
     """Render the Markdown baseline ablation report matching Spec Section 10.3."""
     ts = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -387,6 +446,12 @@ def render_ablation_markdown(
         f"- **Labeler Mode:** `{labeler_arg}` (resolved counts: `{json.dumps(labeler_counts)}`)",
         "",
     ]
+    if skipped_notes:
+        lines.append("## Skipped Variants")
+        lines.append("")
+        for note in skipped_notes:
+            lines.append(f"- {note}")
+        lines.append("")
 
     if dev_count > 0:
         lines.extend(
@@ -448,9 +513,9 @@ def render_ablation_markdown(
             "",
             (
                 "| Category | Queries | Full-Text | Vector | Hybrid RRF | "
-                "Hybrid + Scoring | Personalized |"
+                "Hybrid + Scoring | Cross-Encoder | Personalized |"
             ),
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
 
@@ -459,8 +524,9 @@ def render_ablation_markdown(
         vec_cat = by_variant.get("vector_only", {}).get(cat)
         hyb_cat = by_variant.get("hybrid_rrf", {}).get(cat)
         feat_cat = by_variant.get("hybrid_feature_scoring", {}).get(cat)
+        ce_cat = by_variant.get("hybrid_cross_encoder_rerank", {}).get(cat)
         pers_cat = by_variant.get("personalized_profile_conditioned", {}).get(cat)
-        ref = pers_cat or feat_cat or hyb_cat or ft_cat or vec_cat
+        ref = pers_cat or ce_cat or feat_cat or hyb_cat or ft_cat or vec_cat
         if not ref:
             continue
         lines.append(
@@ -469,6 +535,7 @@ def render_ablation_markdown(
             f"{(vec_cat or {}).get('ndcg_10', 0.0):.4f} | "
             f"{(hyb_cat or {}).get('ndcg_10', 0.0):.4f} | "
             f"{(feat_cat or {}).get('ndcg_10', 0.0):.4f} | "
+            f"{(ce_cat or {}).get('ndcg_10', 0.0):.4f} | "
             f"{(pers_cat or {}).get('ndcg_10', 0.0):.4f} |"
         )
 
@@ -480,15 +547,18 @@ def run_retrieval_eval(
     *,
     engine: Engine | None = None,
     embedder: Embedder | None = None,
+    cross_encoder: CrossEncoderReranker | None = None,
+    llm_reranker: LLMListwiseReranker | None = None,
     split: Literal["dev", "held_out", "all"] = "all",
     labeler: Literal["auto", "human", "llm", "heuristic"] = "auto",
     report_path: Path | None = DEFAULT_REPORT_PATH,
     rrf_k: int = 60,
+    rerank_top_k: int = 25,
     limit: int = 50,
     model_name: str | None = None,
     expected_dim: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Run all 3 baseline retrieval evaluations, log to `eval_runs`, and write Markdown report."""
+    """Run all baseline & offline rerank evaluations, log to `eval_runs`, and write report."""
     settings = get_settings()
     target_model = model_name or settings.embedding_model
     target_dim = expected_dim or settings.embedding_dim
@@ -497,13 +567,25 @@ def run_retrieval_eval(
         model_name=target_model,
         expected_dim=target_dim,
     )
+    target_ce = cross_encoder or CrossEncoderReranker(top_k=rerank_top_k)
 
-    # Warm up the embedder once outside per-query latency measurement so p50/p95
-    # capture steady-state query inference rather than cold ONNX model loading.
+    # Warm up models once outside per-query latency measurement so p50/p95
+    # capture steady-state inference rather than cold ONNX model loading.
     target_embedder.embed_texts(["warmup query"])
+    target_ce._score_pairs("warmup query", ["warmup job posting"])
+
+    llm_available = llm_reranker is not None or bool(
+        settings.llm_api_key and settings.llm_api_key.strip()
+    )
+    target_llm: LLMListwiseReranker | None = (
+        llm_reranker
+        if llm_reranker is not None
+        else (LLMListwiseReranker(top_k=rerank_top_k) if llm_available else None)
+    )
 
     git_sha = _get_git_sha()
     eval_results: list[dict[str, Any]] = []
+    skipped_notes: list[str] = []
 
     with target_engine.begin() as conn:
         all_queries = load_eval_queries_from_db(conn)
@@ -522,18 +604,31 @@ def run_retrieval_eval(
         )
 
         for variant in VARIANTS:
+            if variant == "hybrid_llm_rerank" and target_llm is None:
+                note = (
+                    "`hybrid_llm_rerank`: skipped because `LLM_API_KEY` is not configured "
+                    "in `.env` (set `LLM_API_KEY` and re-run `make eval` to measure LLM "
+                    "listwise reranking)."
+                )
+                skipped_notes.append(note)
+                logger.info("eval_variant_skipped", variant=variant, reason="LLM_API_KEY unset")
+                continue
+
             res = evaluate_variant(
                 conn,
                 variant=variant,
                 queries=queries,
                 relevance_by_query=relevance_by_query,
                 embedder=target_embedder,
+                cross_encoder=target_ce,
+                llm_reranker=target_llm,
+                rerank_top_k=rerank_top_k,
                 rrf_k=rrf_k,
                 limit=limit,
                 model_name=target_model,
                 expected_dim=target_dim,
             )
-            config = {
+            config: dict[str, Any] = {
                 "variant": variant,
                 "split": split,
                 "labeler_mode": labeler,
@@ -543,6 +638,13 @@ def run_retrieval_eval(
                 "embedding_model": target_model,
                 "embedding_dim": target_dim,
             }
+            if variant == "hybrid_cross_encoder_rerank":
+                config["rerank_model"] = target_ce.model_name
+                config["rerank_top_k"] = rerank_top_k
+            elif variant == "hybrid_llm_rerank" and target_llm is not None:
+                config["llm_model"] = target_llm.model_name
+                config["rerank_top_k"] = rerank_top_k
+
             run_id = conn.execute(
                 INSERT_EVAL_RUN_SQL,
                 {
@@ -578,6 +680,7 @@ def run_retrieval_eval(
             labeler_counts=labeler_counts,
             dev_count=dev_count,
             held_out_count=held_out_count,
+            skipped_notes=skipped_notes,
         )
         report_path.write_text(markdown, encoding="utf-8")
         logger.info("ablation_report_written", path=str(report_path))
