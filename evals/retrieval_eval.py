@@ -21,6 +21,7 @@ from app.db.session import get_engine
 from app.ingestion.embed import Embedder, FastEmbedder
 from app.retrieval.fulltext import search_fulltext
 from app.retrieval.fusion import hybrid_search
+from app.retrieval.scoring import RankingContext, personalized_search
 from app.retrieval.vector import search_vector_by_text
 from evals.label import load_eval_queries_from_db, parse_hard_filters
 from evals.metrics import (
@@ -35,7 +36,13 @@ from evals.schemas import GOLDEN_CATEGORIES, GoldenQuery
 logger = structlog.get_logger(__name__)
 
 DEFAULT_REPORT_PATH = Path("evals/reports/baseline_ablation.md")
-VARIANTS: tuple[str, ...] = ("fulltext_only", "vector_only", "hybrid_rrf")
+VARIANTS: tuple[str, ...] = (
+    "fulltext_only",
+    "vector_only",
+    "hybrid_rrf",
+    "hybrid_feature_scoring",
+    "personalized_profile_conditioned",
+)
 LABELER_PRIORITY: tuple[str, ...] = ("human", "llm", "heuristic")
 
 FETCH_EVAL_RELEVANCE_SQL = text(
@@ -144,12 +151,55 @@ def _aggregate_records(records: list[dict[str, Any]]) -> dict[str, float]:
     }
 
 
+def format_profile_embedding_text(profile: dict[str, Any]) -> str:
+    """Format a simulated user profile into canonical text for `profile_embedding`."""
+    roles = ", ".join(str(r) for r in profile.get("target_roles", []) if r)
+    skills = ", ".join(str(s) for s in profile.get("skills", []) if s)
+    seniority = str(profile.get("seniority") or "unspecified")
+    locs = ", ".join(str(loc) for loc in profile.get("preferred_locations", []) if loc)
+    remote = str(profile.get("remote_preference") or "any")
+    return (
+        f"Target roles: {roles or 'Software Engineer'}\n"
+        f"Skills: {skills or 'None'}\n"
+        f"Seniority: {seniority}\n"
+        f"Preferred locations: {locs or 'Any'} ({remote})"
+    )
+
+
+def build_ranking_context_from_profile(
+    profile: dict[str, Any] | None,
+    *,
+    embedder: Embedder,
+    profile_vec_cache: dict[str, list[float]],
+) -> RankingContext:
+    """Construct `RankingContext` with cached `profile_embedding` from a query profile."""
+    if not profile:
+        return RankingContext()
+
+    profile_text = format_profile_embedding_text(profile)
+    profile_vec = profile_vec_cache.get(profile_text)
+    if profile_vec is None:
+        profile_vec = embedder.embed_texts([profile_text])[0]
+        profile_vec_cache[profile_text] = profile_vec
+
+    return RankingContext(
+        profile_embedding=profile_vec,
+        profile_skills=[str(s) for s in profile.get("skills", []) if s],
+        preferred_locations=[str(loc) for loc in profile.get("preferred_locations", []) if loc],
+        remote_preference=(
+            str(profile["remote_preference"]) if profile.get("remote_preference") else None
+        ),
+        target_seniority=str(profile["seniority"]) if profile.get("seniority") else None,
+    )
+
+
 def _run_variant_for_query(
     conn: Connection,
     *,
     variant: str,
     gq: GoldenQuery,
     embedder: Embedder,
+    profile_vec_cache: dict[str, list[float]],
     limit: int = 50,
     rrf_k: int = 60,
     model_name: str | None = None,
@@ -186,6 +236,43 @@ def _run_variant_for_query(
             expected_dim=expected_dim,
         )
         ranked_ids = [h.job_id for h in resp.results]
+    elif variant == "hybrid_feature_scoring":
+        scored_resp = personalized_search(
+            conn,
+            gq.query,
+            embedder,
+            filters=filters,
+            context=RankingContext(),
+            limit=limit,
+            pool_limit=100,
+            stage_limit=100,
+            rrf_k=rrf_k,
+            model_name=model_name,
+            expected_dim=expected_dim,
+            log_search=False,
+        )
+        ranked_ids = [h.job_id for h in scored_resp.results]
+    elif variant == "personalized_profile_conditioned":
+        ctx = build_ranking_context_from_profile(
+            gq.profile,
+            embedder=embedder,
+            profile_vec_cache=profile_vec_cache,
+        )
+        scored_resp = personalized_search(
+            conn,
+            gq.query,
+            embedder,
+            filters=filters,
+            context=ctx,
+            limit=limit,
+            pool_limit=100,
+            stage_limit=100,
+            rrf_k=rrf_k,
+            model_name=model_name,
+            expected_dim=expected_dim,
+            log_search=False,
+        )
+        ranked_ids = [h.job_id for h in scored_resp.results]
     else:
         raise ValueError(f"Unsupported retrieval variant: {variant}")
 
@@ -207,6 +294,7 @@ def evaluate_variant(
 ) -> dict[str, Any]:
     """Evaluate a single retrieval variant over `queries` and aggregate metrics."""
     per_query: list[dict[str, Any]] = []
+    profile_vec_cache: dict[str, list[float]] = {}
 
     for gq in queries:
         ranked_ids, latency_ms = _run_variant_for_query(
@@ -214,6 +302,7 @@ def evaluate_variant(
             variant=variant,
             gq=gq,
             embedder=embedder,
+            profile_vec_cache=profile_vec_cache,
             limit=limit,
             rrf_k=rrf_k,
             model_name=model_name,
@@ -321,22 +410,57 @@ def render_ablation_markdown(
 
     lines.extend(
         [
-            "## Overall Per-Category Breakdown (nDCG@10 / Recall@10)",
+            "## Profile-Conditioned Subset Ablation",
             "",
             (
-                "| Category | Queries | Full-Text nDCG@10 | Vector nDCG@10 | "
-                "Hybrid RRF nDCG@10 | Hybrid Recall@10 |"
+                "| Variant | Queries | Recall@10 | Recall@50 | MRR@10 | nDCG@10 | "
+                "Precision@5 | p50 (ms) | p95 (ms) |"
             ),
-            "| --- | ---: | ---: | ---: | ---: | ---: |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    by_variant = {r["variant"]: r["metrics"]["by_category"] for r in results}
+    for item in results:
+        if item["variant"] not in {
+            "hybrid_rrf",
+            "hybrid_feature_scoring",
+            "personalized_profile_conditioned",
+        }:
+            continue
+        prof_m = by_variant.get(item["variant"], {}).get("profile_conditioned")
+        if not prof_m:
+            continue
+        lines.append(
+            f"| `{item['variant']}` | {int(prof_m['count'])} | "
+            f"{prof_m['recall_10']:.4f} | "
+            f"{prof_m['recall_50']:.4f} | "
+            f"{prof_m['mrr_10']:.4f} | "
+            f"{prof_m['ndcg_10']:.4f} | "
+            f"{prof_m['precision_5']:.4f} | "
+            f"{prof_m['p50_ms']:.2f} | "
+            f"{prof_m['p95_ms']:.2f} |"
+        )
+    lines.append("")
+
+    lines.extend(
+        [
+            "## Overall Per-Category Breakdown (nDCG@10)",
+            "",
+            (
+                "| Category | Queries | Full-Text | Vector | Hybrid RRF | "
+                "Hybrid + Scoring | Personalized |"
+            ),
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
 
-    by_variant = {r["variant"]: r["metrics"]["by_category"] for r in results}
     for cat in GOLDEN_CATEGORIES:
         ft_cat = by_variant.get("fulltext_only", {}).get(cat)
         vec_cat = by_variant.get("vector_only", {}).get(cat)
         hyb_cat = by_variant.get("hybrid_rrf", {}).get(cat)
-        ref = hyb_cat or ft_cat or vec_cat
+        feat_cat = by_variant.get("hybrid_feature_scoring", {}).get(cat)
+        pers_cat = by_variant.get("personalized_profile_conditioned", {}).get(cat)
+        ref = pers_cat or feat_cat or hyb_cat or ft_cat or vec_cat
         if not ref:
             continue
         lines.append(
@@ -344,7 +468,8 @@ def render_ablation_markdown(
             f"{(ft_cat or {}).get('ndcg_10', 0.0):.4f} | "
             f"{(vec_cat or {}).get('ndcg_10', 0.0):.4f} | "
             f"{(hyb_cat or {}).get('ndcg_10', 0.0):.4f} | "
-            f"{(hyb_cat or {}).get('recall_10', 0.0):.4f} |"
+            f"{(feat_cat or {}).get('ndcg_10', 0.0):.4f} | "
+            f"{(pers_cat or {}).get('ndcg_10', 0.0):.4f} |"
         )
 
     lines.append("")

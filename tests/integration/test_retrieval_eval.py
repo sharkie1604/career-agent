@@ -155,7 +155,7 @@ def test_retrieval_eval_computes_metrics_and_persists_eval_runs(tmp_path: Path) 
             expected_dim=768,
         )
 
-        assert len(results) == 3
+        assert len(results) == 5
         created_run_ids = [int(r["eval_run_id"]) for r in results]
 
         with engine.connect() as conn:
@@ -170,11 +170,13 @@ def test_retrieval_eval_computes_metrics_and_persists_eval_runs(tmp_path: Path) 
                 ),
                 {"ids": created_run_ids},
             ).fetchall()
-        assert len(db_runs) == 3
+        assert len(db_runs) == 5
         assert [r.name for r in db_runs] == [
             "baseline_fulltext_only",
             "baseline_vector_only",
             "baseline_hybrid_rrf",
+            "baseline_hybrid_feature_scoring",
+            "baseline_personalized_profile_conditioned",
         ]
         for r in db_runs:
             cfg = r.config if isinstance(r.config, dict) else json.loads(r.config)

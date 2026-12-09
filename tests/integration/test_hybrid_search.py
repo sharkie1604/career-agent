@@ -314,12 +314,9 @@ def test_debug_search_endpoint_returns_stage_diagnostics(db_conn: Connection) ->
     payload = resp.json()
     assert payload["query"] == "zxqdbg python backend"
     assert isinstance(payload["relaxed_filters"], list)
-    assert set(payload["stage_timings_ms"].keys()) == {
-        "fulltext_ms",
-        "vector_ms",
-        "fusion_ms",
-        "total_ms",
-    }
+    assert {"fulltext_ms", "vector_ms", "fusion_ms", "total_ms"} <= set(
+        payload["stage_timings_ms"].keys()
+    )
     assert payload["candidate_counts"]["returned"] >= 1
     first = payload["results"][0]
     assert first["title"] == "Zxqdbg Python Backend Engineer"
