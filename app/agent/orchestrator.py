@@ -1,0 +1,629 @@
+"""Agent orchestrator with bounded tool loop, rolling context compaction, and grounding."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from collections.abc import AsyncIterator, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import ValidationError
+from sqlalchemy import Connection, text
+
+from app.agent.schemas import FinalAnswer, JobCard
+from app.agent.tools import ToolExecutionContext, ToolRegistry
+from app.api.profile import ProfileResponse, fetch_profile_for_user
+from app.ingestion.embed import Embedder
+from app.llm.base import LLMClient, LLMMessage, LLMToolCall
+
+_PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
+_SAFE_PROMPT_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+_CODE_FENCE_RE = re.compile(
+    r"^```(?:json)?\s*\r?\n?(.*?)\r?\n?```\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+
+DEFAULT_MAX_ITERATIONS = 6
+DEFAULT_MAX_VALIDATION_RETRIES = 2
+DEFAULT_HISTORY_LIMIT = 20
+DEFAULT_HISTORY_CHAR_BUDGET = 12_000
+DEFAULT_KEEP_RECENT_TURNS = 10
+
+
+@dataclass(frozen=True, slots=True)
+class SSEEvent:
+    """Structured server-sent event emitted by `AgentOrchestrator.run_turn`."""
+
+    event: Literal["status", "final", "error"]
+    data: dict[str, Any]
+
+    def to_sse_frame(self) -> str:
+        """Serialize as a standard SSE wire frame (`event:` + `data:` + blank line)."""
+        return f"event: {self.event}\ndata: {json.dumps(self.data, default=str)}\n\n"
+
+
+@dataclass(slots=True)
+class _RecordedToolCall:
+    tool_name: str
+    arguments: dict[str, Any]
+    result: dict[str, Any]
+    error: str | None
+    latency_ms: int
+
+
+def load_system_prompt(version: str = "v1") -> str:
+    """Load a versioned system prompt template from `app/agent/prompts/{version}.txt`."""
+    if not _SAFE_PROMPT_RE.match(version):
+        raise ValueError(f"Invalid prompt version identifier: {version!r}")
+    prompt_path = _PROMPT_DIR / f"{version}.txt"
+    if not prompt_path.is_file():
+        raise ValueError(f"Prompt version '{version}' not found at {prompt_path}")
+    return prompt_path.read_text(encoding="utf-8").strip()
+
+
+def _extract_json_text(raw_text: str) -> str:
+    stripped = raw_text.strip()
+    fence_match = _CODE_FENCE_RE.match(stripped)
+    if fence_match:
+        return fence_match.group(1).strip()
+
+    # Handle minor preamble/postamble around a single JSON object.
+    first_brace = stripped.find("{")
+    last_brace = stripped.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        return stripped[first_brace : last_brace + 1]
+    return stripped
+
+
+def parse_final_answer(raw_text: str) -> FinalAnswer:
+    """Parse raw or fenced LLM JSON output into a validated `FinalAnswer`."""
+    cleaned = _extract_json_text(raw_text)
+    if not cleaned:
+        raise ValueError("Empty LLM response; expected FinalAnswer JSON.")
+    payload = json.loads(cleaned)
+    if not isinstance(payload, dict):
+        raise ValueError("FinalAnswer JSON root must be an object.")
+    return FinalAnswer.model_validate(payload)
+
+
+def find_ungrounded_job_ids(final_answer: FinalAnswer, allowed_job_ids: set[UUID]) -> list[UUID]:
+    """Return any `JobCard.job_id` entries missing from `allowed_job_ids`."""
+    return [card.job_id for card in final_answer.jobs if card.job_id not in allowed_job_ids]
+
+
+def validate_and_ground_final_answer(
+    raw_text: str,
+    allowed_job_ids: set[UUID],
+) -> tuple[FinalAnswer | None, FinalAnswer | None, str | None]:
+    """Validate JSON schema and grounding against `allowed_job_ids`.
+
+    Returns `(validated_answer, parsed_before_grounding, error_message)`.
+    When `parsed_before_grounding` is returned alongside a grounding error, callers can
+    safely drop ungrounded cards after retries exhaust without losing the prose response.
+    """
+    try:
+        parsed = parse_final_answer(raw_text)
+    except (ValueError, json.JSONDecodeError, ValidationError) as exc:
+        return None, None, f"Invalid FinalAnswer JSON: {exc}"
+
+    ungrounded = find_ungrounded_job_ids(parsed, allowed_job_ids)
+    if ungrounded:
+        bad_ids = ", ".join(str(jid) for jid in ungrounded)
+        return (
+            None,
+            parsed,
+            f"Ungrounded job_id(s) not returned by tools or saved jobs in this session: {bad_ids}. "
+            "Only cite exact job_id values present in tool results.",
+        )
+    return parsed, parsed, None
+
+
+def _tool_status_payload(tool_call: LLMToolCall) -> dict[str, Any]:
+    name = tool_call.name
+    if name == "search_jobs":
+        return {"stage": "searching", "tool": name, "detail": "Searching active jobs..."}
+    if name == "find_similar_jobs":
+        return {"stage": "searching", "tool": name, "detail": "Finding similar roles..."}
+    if name == "get_job_details":
+        return {"stage": "tool", "tool": name, "detail": "Inspecting job details..."}
+    if name == "compare_jobs":
+        return {"stage": "tool", "tool": name, "detail": "Comparing selected jobs..."}
+    if name in {"get_user_profile", "update_user_profile"}:
+        return {"stage": "profile", "tool": name, "detail": "Checking your profile..."}
+    if name in {"save_job", "dismiss_job", "list_saved_jobs"}:
+        return {"stage": "tool", "tool": name, "detail": "Updating saved jobs..."}
+    return {"stage": "tool", "tool": name, "detail": f"Running {name}..."}
+
+
+def _format_profile_context(profile: ProfileResponse | None) -> str:
+    if profile is None:
+        return "User Profile: unavailable (cold start)."
+    parts: list[str] = []
+    if profile.headline:
+        parts.append(f"Headline: {profile.headline}")
+    if profile.target_roles:
+        parts.append(f"Target roles: {', '.join(profile.target_roles)}")
+    if profile.skills:
+        parts.append(f"Skills: {', '.join(profile.skills)}")
+    if profile.preferred_locations:
+        parts.append(f"Preferred locations: {', '.join(profile.preferred_locations)}")
+    if profile.remote_preference:
+        parts.append(f"Remote preference: {profile.remote_preference}")
+    if profile.seniority:
+        parts.append(f"Seniority: {profile.seniority}")
+    if profile.employment_types:
+        parts.append(f"Employment types: {', '.join(profile.employment_types)}")
+    if not parts:
+        return "User Profile: empty (cold start — no saved skills or preferences yet)."
+    return "User Profile:\n" + "\n".join(f"- {line}" for line in parts)
+
+
+def _compact_history_summary(
+    existing_summary: str | None,
+    overflow_rows: Sequence[tuple[str, str]],
+    *,
+    max_chars: int = 2000,
+) -> str:
+    """Fold older conversation turns into a bounded rolling summary preserving constraints."""
+    lines: list[str] = []
+    if existing_summary and existing_summary.strip():
+        lines.append(existing_summary.strip())
+
+    for role, content in overflow_rows:
+        cleaned = " ".join(content.split())
+        if not cleaned:
+            continue
+        snippet = cleaned[:220] + ("..." if len(cleaned) > 220 else "")
+        label = "User" if role == "user" else "Assistant"
+        lines.append(f"- {label}: {snippet}")
+
+    combined = "\n".join(lines).strip()
+    if len(combined) > max_chars:
+        # Keep the newest constraints/turns if summary approaches budget.
+        combined = "..." + combined[-(max_chars - 3) :]
+    return combined
+
+
+def _auto_title(user_message: str) -> str:
+    collapsed = " ".join(user_message.split())
+    if len(collapsed) <= 80:
+        return collapsed
+    trimmed = collapsed[:77].rsplit(" ", 1)[0]
+    return (trimmed or collapsed[:77]) + "..."
+
+
+class AgentOrchestrator:
+    """Runs bounded BYOK tool-calling turns, validates grounding, and persists chat audit logs."""
+
+    def __init__(
+        self,
+        *,
+        llm_client: LLMClient,
+        tool_registry: ToolRegistry,
+        conn: Connection,
+        user_id: UUID,
+        conversation_id: UUID,
+        embedder: Embedder,
+        prompt_version: str = "v1",
+        max_iterations: int = DEFAULT_MAX_ITERATIONS,
+        max_validation_retries: int = DEFAULT_MAX_VALIDATION_RETRIES,
+        history_limit: int = DEFAULT_HISTORY_LIMIT,
+        history_char_budget: int = DEFAULT_HISTORY_CHAR_BUDGET,
+    ) -> None:
+        self.llm_client = llm_client
+        self.tool_registry = tool_registry
+        self.conn = conn
+        self.user_id = user_id
+        self.conversation_id = conversation_id
+        self.embedder = embedder
+        self.prompt_version = prompt_version
+        self.max_iterations = max_iterations
+        self.max_validation_retries = max_validation_retries
+        self.history_limit = history_limit
+        self.history_char_budget = history_char_budget
+        self._system_prompt = load_system_prompt(prompt_version)
+
+    def _fetch_saved_job_ids(self) -> set[UUID]:
+        rows = self.conn.execute(
+            text(
+                """
+                WITH latest_save_or_dismiss AS (
+                    SELECT DISTINCT ON (ji.job_id)
+                        ji.job_id,
+                        ji.event
+                    FROM job_interactions ji
+                    WHERE ji.user_id = CAST(:user_id AS uuid)
+                      AND ji.event IN ('saved', 'dismissed')
+                    ORDER BY ji.job_id, ji.created_at DESC, ji.id DESC
+                )
+                SELECT job_id
+                FROM latest_save_or_dismiss
+                WHERE event = 'saved'
+                """
+            ),
+            {"user_id": str(self.user_id)},
+        ).fetchall()
+        return {UUID(str(r[0])) for r in rows}
+
+    def _assemble_context(
+        self,
+        user_message: str,
+    ) -> tuple[list[LLMMessage], str | None]:
+        conv_row = self.conn.execute(
+            text(
+                """
+                SELECT title, summary
+                FROM conversations
+                WHERE id = CAST(:conv_id AS uuid) AND user_id = CAST(:user_id AS uuid)
+                """
+            ),
+            {"conv_id": str(self.conversation_id), "user_id": str(self.user_id)},
+        ).fetchone()
+        if conv_row is None:
+            raise ValueError(f"Conversation {self.conversation_id} not found for user")
+
+        current_summary: str | None = str(conv_row.summary) if conv_row.summary else None
+        existing_title: str | None = str(conv_row.title) if conv_row.title else None
+
+        msg_rows = self.conn.execute(
+            text(
+                """
+                SELECT role, content, structured
+                FROM messages
+                WHERE conversation_id = CAST(:conv_id AS uuid)
+                  AND role IN ('user', 'assistant')
+                ORDER BY created_at ASC, CASE role WHEN 'user' THEN 0 ELSE 1 END ASC, id ASC
+                """
+            ),
+            {"conv_id": str(self.conversation_id)},
+        ).fetchall()
+
+        history: list[tuple[str, str]] = []
+        for row in msg_rows:
+            role = str(row.role)
+            text_val = ""
+            if isinstance(row.structured, dict) and row.structured.get("message"):
+                text_val = str(row.structured["message"])
+            elif row.content:
+                text_val = str(row.content)
+            if text_val:
+                history.append((role, text_val))
+
+        total_chars = sum(len(text_val) for _, text_val in history)
+        if len(history) > self.history_limit or (
+            total_chars > self.history_char_budget and len(history) > DEFAULT_KEEP_RECENT_TURNS
+        ):
+            keep_count = min(DEFAULT_KEEP_RECENT_TURNS, self.history_limit)
+            overflow = history[:-keep_count] if keep_count > 0 else history
+            recent = history[-keep_count:] if keep_count > 0 else []
+            current_summary = _compact_history_summary(current_summary, overflow)
+            self.conn.execute(
+                text(
+                    """
+                    UPDATE conversations
+                    SET summary = :summary
+                    WHERE id = CAST(:conv_id AS uuid)
+                    """
+                ),
+                {"summary": current_summary, "conv_id": str(self.conversation_id)},
+            )
+        else:
+            recent = history
+
+        profile = fetch_profile_for_user(self.conn, self.user_id)
+        system_blocks = [
+            self._system_prompt,
+            _format_profile_context(profile),
+        ]
+        if current_summary:
+            system_blocks.append(f"Conversation Summary (earlier turns):\n{current_summary}")
+
+        llm_messages: list[LLMMessage] = [
+            LLMMessage(role="system", content="\n\n".join(system_blocks)),
+        ]
+        for role, text_val in recent:
+            llm_messages.append(
+                LLMMessage(
+                    role="user" if role == "user" else "assistant",
+                    content=text_val,
+                )
+            )
+        llm_messages.append(LLMMessage(role="user", content=user_message))
+        return llm_messages, existing_title
+
+    def _persist_turn(
+        self,
+        *,
+        user_message: str,
+        existing_title: str | None,
+        final_answer: FinalAnswer,
+        recorded_calls: list[_RecordedToolCall],
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        latency_ms: int,
+    ) -> UUID:
+        """Persist user message, assistant structured message, tool calls, and title update."""
+        user_created_at = self.conn.execute(
+            text(
+                """
+                INSERT INTO messages (conversation_id, role, content, created_at)
+                VALUES (CAST(:conv_id AS uuid), 'user', :content, clock_timestamp())
+                RETURNING created_at
+                """
+            ),
+            {"conv_id": str(self.conversation_id), "content": user_message},
+        ).scalar_one()
+
+        structured_json = final_answer.model_dump(mode="json")
+        assistant_msg_id = UUID(
+            str(
+                self.conn.execute(
+                    text(
+                        """
+                        INSERT INTO messages (
+                            conversation_id, role, content, structured,
+                            model, prompt_version, input_tokens, output_tokens, latency_ms,
+                            created_at
+                        )
+                        VALUES (
+                            CAST(:conv_id AS uuid),
+                            'assistant',
+                            :content,
+                            CAST(:structured AS jsonb),
+                            :model,
+                            :prompt_version,
+                            :input_tokens,
+                            :output_tokens,
+                            :latency_ms,
+                            GREATEST(
+                                clock_timestamp(),
+                                CAST(:user_created_at AS timestamptz) + interval '1 millisecond'
+                            )
+                        )
+                        RETURNING id
+                        """
+                    ),
+                    {
+                        "conv_id": str(self.conversation_id),
+                        "content": final_answer.message,
+                        "structured": json.dumps(structured_json),
+                        "model": model,
+                        "prompt_version": self.prompt_version,
+                        "input_tokens": input_tokens,
+                        "output_tokens": output_tokens,
+                        "latency_ms": latency_ms,
+                        "user_created_at": user_created_at,
+                    },
+                ).scalar_one()
+            )
+        )
+
+        for call in recorded_calls:
+            self.conn.execute(
+                text(
+                    """
+                    INSERT INTO tool_calls (
+                        message_id, tool_name, arguments, result, error, latency_ms
+                    )
+                    VALUES (
+                        CAST(:message_id AS uuid),
+                        :tool_name,
+                        CAST(:arguments AS jsonb),
+                        CAST(:result AS jsonb),
+                        :error,
+                        :latency_ms
+                    )
+                    """
+                ),
+                {
+                    "message_id": str(assistant_msg_id),
+                    "tool_name": call.tool_name,
+                    "arguments": json.dumps(call.arguments, default=str),
+                    "result": json.dumps(call.result, default=str),
+                    "error": call.error,
+                    "latency_ms": call.latency_ms,
+                },
+            )
+
+        new_title = existing_title if existing_title else _auto_title(user_message)
+        self.conn.execute(
+            text(
+                """
+                UPDATE conversations
+                SET title = :title, updated_at = now()
+                WHERE id = CAST(:conv_id AS uuid)
+                """
+            ),
+            {"title": new_title, "conv_id": str(self.conversation_id)},
+        )
+        return assistant_msg_id
+
+    async def run_turn(self, user_message: str) -> AsyncIterator[SSEEvent]:
+        """Execute one conversational turn, yielding structured SSE progress & final events."""
+        cleaned_input = user_message.strip()
+        if not cleaned_input:
+            raise ValueError("User message cannot be empty.")
+
+        t0 = time.perf_counter()
+        llm_messages, existing_title = self._assemble_context(cleaned_input)
+
+        yield SSEEvent(
+            event="status",
+            data={"stage": "thinking", "detail": "Understanding your request..."},
+        )
+
+        tool_specs = self.tool_registry.get_tool_specs()
+        tool_ctx = ToolExecutionContext(
+            conn=self.conn,
+            user_id=self.user_id,
+            conversation_id=self.conversation_id,
+            embedder=self.embedder,
+        )
+
+        allowed_job_ids: set[UUID] = set()
+        recorded_calls: list[_RecordedToolCall] = []
+        total_input_tokens = 0
+        total_output_tokens = 0
+        last_model = self.llm_client.model
+        candidate_text: str | None = None
+
+        for _ in range(self.max_iterations):
+            response = await self.llm_client.chat(
+                llm_messages,
+                tools=tool_specs,
+                max_tokens=2048,
+            )
+            total_input_tokens += response.usage.input_tokens
+            total_output_tokens += response.usage.output_tokens
+            last_model = response.model
+
+            if response.tool_calls:
+                llm_messages.append(
+                    LLMMessage(
+                        role="assistant",
+                        content=response.content,
+                        tool_calls=response.tool_calls,
+                    )
+                )
+                for tc in response.tool_calls:
+                    yield SSEEvent(event="status", data=_tool_status_payload(tc))
+                    outcome = await self.tool_registry.execute(tc.name, tc.arguments, tool_ctx)
+                    allowed_job_ids |= outcome.referenced_job_ids
+                    recorded_calls.append(
+                        _RecordedToolCall(
+                            tool_name=tc.name,
+                            arguments=tc.arguments,
+                            result=outcome.payload,
+                            error=outcome.error,
+                            latency_ms=outcome.latency_ms,
+                        )
+                    )
+                    llm_messages.append(
+                        LLMMessage(
+                            role="tool",
+                            tool_call_id=tc.id,
+                            name=tc.name,
+                            content=json.dumps(outcome.payload, default=str),
+                        )
+                    )
+                continue
+
+            candidate_text = response.content or ""
+            break
+
+        if candidate_text is None:
+            yield SSEEvent(
+                event="status",
+                data={"stage": "synthesizing", "detail": "Finalizing grounded recommendations..."},
+            )
+            llm_messages.append(
+                LLMMessage(
+                    role="user",
+                    content=(
+                        "Tool call budget reached. Provide your FinalAnswer JSON now grounded "
+                        "strictly in the tool outputs already returned above."
+                    ),
+                )
+            )
+            synth_resp = await self.llm_client.chat(
+                llm_messages,
+                tools=None,
+                max_tokens=2048,
+            )
+            total_input_tokens += synth_resp.usage.input_tokens
+            total_output_tokens += synth_resp.usage.output_tokens
+            last_model = synth_resp.model
+            candidate_text = synth_resp.content or ""
+
+        saved_job_ids = self._fetch_saved_job_ids()
+        grounded_pool = allowed_job_ids | saved_job_ids
+
+        final_answer, parsed_partial, validation_error = validate_and_ground_final_answer(
+            candidate_text,
+            grounded_pool,
+        )
+
+        retries_used = 0
+        while final_answer is None and retries_used < self.max_validation_retries:
+            retries_used += 1
+            yield SSEEvent(
+                event="status",
+                data={
+                    "stage": "verifying",
+                    "detail": "Verifying grounded job recommendations...",
+                },
+            )
+            llm_messages.append(LLMMessage(role="assistant", content=candidate_text))
+            llm_messages.append(
+                LLMMessage(
+                    role="user",
+                    content=(
+                        f"{validation_error}\n"
+                        "Return ONLY valid JSON matching FinalAnswer (`message`, `jobs`, "
+                        "`follow_up_question`, `memory_updates`), citing only tool-returned "
+                        "job_ids."
+                    ),
+                )
+            )
+            retry_resp = await self.llm_client.chat(
+                llm_messages,
+                tools=None,
+                max_tokens=2048,
+            )
+            total_input_tokens += retry_resp.usage.input_tokens
+            total_output_tokens += retry_resp.usage.output_tokens
+            last_model = retry_resp.model
+            candidate_text = retry_resp.content or ""
+            final_answer, parsed_partial, validation_error = validate_and_ground_final_answer(
+                candidate_text,
+                grounded_pool,
+            )
+
+        if final_answer is None:
+            if parsed_partial is not None:
+                # Strip ungrounded job cards deterministically rather than emitting hallucinations.
+                safe_cards: list[JobCard] = [
+                    card for card in parsed_partial.jobs if card.job_id in grounded_pool
+                ]
+                final_answer = FinalAnswer(
+                    message=parsed_partial.message,
+                    jobs=safe_cards,
+                    follow_up_question=parsed_partial.follow_up_question,
+                    memory_updates=parsed_partial.memory_updates,
+                )
+            else:
+                final_answer = FinalAnswer(
+                    message=(
+                        "I could not format a grounded response for that request right now. "
+                        "Please try rephrasing what kind of roles you are looking for."
+                    ),
+                    jobs=[],
+                    follow_up_question=None,
+                    memory_updates=[],
+                )
+
+        latency_ms = int(round((time.perf_counter() - t0) * 1000.0))
+        assistant_msg_id = self._persist_turn(
+            user_message=cleaned_input,
+            existing_title=existing_title,
+            final_answer=final_answer,
+            recorded_calls=recorded_calls,
+            model=last_model,
+            input_tokens=total_input_tokens,
+            output_tokens=total_output_tokens,
+            latency_ms=latency_ms,
+        )
+
+        yield SSEEvent(
+            event="final",
+            data={
+                **final_answer.model_dump(mode="json"),
+                "message_id": str(assistant_msg_id),
+                "conversation_id": str(self.conversation_id),
+            },
+        )
