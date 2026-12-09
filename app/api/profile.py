@@ -9,7 +9,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_embedder
@@ -143,37 +143,29 @@ def _row_to_profile_response(row: Any) -> ProfileResponse:
     )
 
 
-@router.get("/profile", response_model=ProfileResponse)
-def get_profile(
-    current_user: UserRecord = Depends(get_current_user),  # noqa: B008
-    db: Session = Depends(get_db),  # noqa: B008
-) -> ProfileResponse:
-    """Fetch the authenticated user's profile."""
-    conn = db.connection()
+def fetch_profile_for_user(conn: Connection, user_id: UUID) -> ProfileResponse | None:
+    """Fetch a user's `ProfileResponse` row, or return `None` if absent."""
     row = conn.execute(
         text(f"SELECT {_PROFILE_SELECT_COLS} FROM profiles WHERE user_id = CAST(:uid AS uuid)"),
-        {"uid": str(current_user.id)},
+        {"uid": str(user_id)},
     ).fetchone()
-    if row is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found")
-    return _row_to_profile_response(row)
+    return _row_to_profile_response(row) if row is not None else None
 
 
-@router.put("/profile", response_model=ProfileResponse)
-def update_profile(
+def update_profile_for_user(
+    conn: Connection,
+    *,
+    user_id: UUID,
     payload: ProfileUpdateRequest,
-    current_user: UserRecord = Depends(get_current_user),  # noqa: B008
-    db: Session = Depends(get_db),  # noqa: B008
-    embedder: Embedder = Depends(get_embedder),  # noqa: B008
-) -> ProfileResponse:
-    """Update profile fields, increment version, and eagerly recompute `profile_embedding`."""
-    conn = db.connection()
+    embedder: Embedder,
+) -> ProfileResponse | None:
+    """Merge profile updates, bump version, and recompute `profile_embedding`."""
     existing = conn.execute(
         text(f"SELECT {_PROFILE_SELECT_COLS} FROM profiles WHERE user_id = CAST(:uid AS uuid)"),
-        {"uid": str(current_user.id)},
+        {"uid": str(user_id)},
     ).fetchone()
     if existing is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found")
+        return None
 
     fields_set = payload.model_fields_set
     headline = payload.headline if "headline" in fields_set else existing.headline
@@ -265,7 +257,7 @@ def update_profile(
             """
         ),
         {
-            "uid": str(current_user.id),
+            "uid": str(user_id),
             "headline": headline,
             "summary": summary,
             "skills": skills,
@@ -282,5 +274,36 @@ def update_profile(
         },
     ).fetchone()
     assert updated is not None
-    db.commit()
     return _row_to_profile_response(updated)
+
+
+@router.get("/profile", response_model=ProfileResponse)
+def get_profile(
+    current_user: UserRecord = Depends(get_current_user),  # noqa: B008
+    db: Session = Depends(get_db),  # noqa: B008
+) -> ProfileResponse:
+    """Fetch the authenticated user's profile."""
+    profile = fetch_profile_for_user(db.connection(), current_user.id)
+    if profile is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found")
+    return profile
+
+
+@router.put("/profile", response_model=ProfileResponse)
+def update_profile(
+    payload: ProfileUpdateRequest,
+    current_user: UserRecord = Depends(get_current_user),  # noqa: B008
+    db: Session = Depends(get_db),  # noqa: B008
+    embedder: Embedder = Depends(get_embedder),  # noqa: B008
+) -> ProfileResponse:
+    """Update profile fields, increment version, and eagerly recompute `profile_embedding`."""
+    profile = update_profile_for_user(
+        db.connection(),
+        user_id=current_user.id,
+        payload=payload,
+        embedder=embedder,
+    )
+    if profile is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Profile not found")
+    db.commit()
+    return profile
