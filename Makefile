@@ -19,7 +19,7 @@ embed:
 	python -m app.ingestion.embed --batch-size 64
 
 eval:
-	@echo "TODO: Run retrieval & agent evaluation suite"
+	python -m evals.retrieval_eval
 
 test:
 	pytest

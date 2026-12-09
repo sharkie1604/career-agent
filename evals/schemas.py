@@ -88,3 +88,13 @@ class SnapshotManifest(BaseModel):
     golden_query_count: int = Field(..., ge=0)
     embedding_model: str
     embedding_dim: int = Field(..., gt=0)
+
+
+class RelevanceLabel(BaseModel):
+    """Graded relevance judgment (0..3) for a `(query_id, job_id, labeler)` triple."""
+
+    query_id: int = Field(..., ge=1)
+    job_id: UUID
+    grade: int = Field(..., ge=0, le=3)
+    labeler: Literal["llm", "human", "heuristic"]
+    rationale: str | None = None
