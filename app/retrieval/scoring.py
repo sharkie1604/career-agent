@@ -729,3 +729,69 @@ def personalized_search(
         candidate_counts=counts,
         search_query_id=search_query_id,
     )
+
+
+_REMOTE_PREF_MAP: dict[str, str | None] = {
+    "remote_only": "remote",
+    "hybrid_ok": "hybrid",
+    "onsite_ok": "onsite",
+    "any": None,
+}
+
+FETCH_USER_PROFILE_CONTEXT_SQL = text(
+    """
+    SELECT
+        skills,
+        preferred_locations,
+        remote_preference,
+        seniority,
+        profile_embedding::text AS embedding_text
+    FROM profiles
+    WHERE user_id = CAST(:user_id AS uuid)
+    """
+)
+
+FETCH_DISMISSED_JOBS_SQL = text(
+    """
+    SELECT DISTINCT job_id::text AS job_id
+    FROM job_interactions
+    WHERE user_id = CAST(:user_id AS uuid)
+      AND event = 'dismissed'
+    """
+)
+
+
+def get_user_ranking_context(conn: Connection, user_id: UUID) -> RankingContext:
+    """Load a user's `profiles` signals and dismissed job IDs into a `RankingContext`."""
+    prof_row = conn.execute(
+        FETCH_USER_PROFILE_CONTEXT_SQL,
+        {"user_id": str(user_id)},
+    ).fetchone()
+
+    dismissed_rows = conn.execute(
+        FETCH_DISMISSED_JOBS_SQL,
+        {"user_id": str(user_id)},
+    ).fetchall()
+    dismissed_ids = {UUID(str(r.job_id)) for r in dismissed_rows}
+
+    if prof_row is None:
+        return RankingContext(dismissed_job_ids=dismissed_ids)
+
+    profile_embedding: list[float] | None = None
+    if prof_row.embedding_text is not None:
+        profile_embedding = [float(x) for x in json.loads(str(prof_row.embedding_text))]
+
+    remote_pref = (
+        _REMOTE_PREF_MAP.get(str(prof_row.remote_preference))
+        if prof_row.remote_preference
+        else None
+    )
+
+    return RankingContext(
+        profile_embedding=profile_embedding,
+        profile_skills=list(prof_row.skills or []),
+        preferred_locations=list(prof_row.preferred_locations or []),
+        remote_preference=remote_pref,
+        target_seniority=prof_row.seniority,
+        dismissed_job_ids=dismissed_ids,
+    )

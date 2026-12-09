@@ -5,12 +5,13 @@ from __future__ import annotations
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.api.deps import get_embedder
 from app.db.session import get_db
-from app.ingestion.embed import Embedder, FastEmbedder
+from app.ingestion.embed import Embedder
 from app.retrieval.fusion import hybrid_search
 from app.retrieval.models import HardFilters
 from app.retrieval.scoring import RankingContext, personalized_search
@@ -48,15 +49,6 @@ class DebugSearchResponse(BaseModel):
     stage_timings_ms: dict[str, float]
     candidate_counts: dict[str, int]
     results: list[DebugSearchCandidate]
-
-
-def get_embedder(request: Request) -> Embedder:
-    """Return the app-cached `Embedder` instance, initializing it once on first use."""
-    embedder: Embedder | None = getattr(request.app.state, "embedder", None)
-    if embedder is None:
-        embedder = FastEmbedder()
-        request.app.state.embedder = embedder
-    return embedder
 
 
 @router.get("/search", response_model=DebugSearchResponse)

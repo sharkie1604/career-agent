@@ -43,6 +43,8 @@ class Settings(BaseSettings):
 
     # Auth
     jwt_secret: str = Field(default="change-me-local-dev-secret", repr=False)
+    jwt_algorithm: str = "HS256"
+    jwt_expire_seconds: int = Field(default=60 * 60 * 24 * 30, gt=0)
 
     # Optional server-side LLM key (evals / fallback / capped demo only; chat uses BYOK)
     llm_api_key: str | None = Field(default=None, repr=False)
