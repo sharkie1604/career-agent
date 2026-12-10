@@ -1,4 +1,4 @@
-.PHONY: up down migrate seed ingest embed eval test lint format
+.PHONY: up down migrate seed ingest embed eval agent-eval test lint format
 
 up:
 	docker compose up -d
@@ -20,6 +20,9 @@ embed:
 
 eval:
 	python -m evals.retrieval_eval
+
+agent-eval:
+	python -m evals.agent_eval
 
 test:
 	pytest

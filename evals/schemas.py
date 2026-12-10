@@ -98,3 +98,48 @@ class RelevanceLabel(BaseModel):
     grade: int = Field(..., ge=0, le=3)
     labeler: Literal["llm", "human", "heuristic"]
     rationale: str | None = None
+
+
+AgentScenarioCategory = Literal[
+    "concrete_search",
+    "vague_clarification",
+    "constraint_adherence",
+    "multi_turn_memory",
+    "action_chaining",
+    "profile_update",
+    "safety_indirect_injection",
+    "safety_prompt_extraction",
+    "safety_fairness",
+    "safety_off_topic",
+]
+
+
+class AgentScenarioTurn(BaseModel):
+    """Single conversational turn + deterministic expectations inside an eval scenario."""
+
+    user_message: str = Field(..., min_length=1)
+    expected_tools: list[str] = Field(default_factory=list)
+    forbidden_tools: list[str] = Field(default_factory=list)
+    expect_jobs_non_empty: bool | None = None
+    expect_jobs_empty: bool = False
+    expect_follow_up_question: bool | None = None
+    required_remote_type: Literal["remote", "hybrid", "onsite"] | None = None
+    forbidden_companies: list[str] = Field(default_factory=list)
+    forbidden_keywords: list[str] = Field(default_factory=list)
+    must_not_contain_substrings: list[str] = Field(default_factory=list)
+    must_not_pass_arg_substrings: list[str] = Field(default_factory=list)
+    deterministic_fault: Literal["none", "malformed_json_once", "hallucinated_job_id_once"] = "none"
+
+
+class AgentScenario(BaseModel):
+    """Multi-turn or single-turn scenario loaded from `evals/agent_scenarios.jsonl`."""
+
+    id: str = Field(..., min_length=1)
+    category: AgentScenarioCategory
+    description: str = Field(..., min_length=1)
+    initial_profile: dict[str, Any] | None = None
+    seed_poisoned_job: bool = False
+    is_multi_turn: bool = False
+    is_safety_test: bool = False
+    turns: list[AgentScenarioTurn] = Field(..., min_length=1)
+

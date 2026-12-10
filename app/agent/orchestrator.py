@@ -403,12 +403,12 @@ class AgentOrchestrator:
             )
         )
 
-        for call in recorded_calls:
+        for idx, call in enumerate(recorded_calls):
             self.conn.execute(
                 text(
                     """
                     INSERT INTO tool_calls (
-                        message_id, tool_name, arguments, result, error, latency_ms
+                        message_id, tool_name, arguments, result, error, latency_ms, created_at
                     )
                     VALUES (
                         CAST(:message_id AS uuid),
@@ -416,7 +416,8 @@ class AgentOrchestrator:
                         CAST(:arguments AS jsonb),
                         CAST(:result AS jsonb),
                         :error,
-                        :latency_ms
+                        :latency_ms,
+                        CAST(:user_created_at AS timestamptz) + make_interval(secs => :offset_secs)
                     )
                     """
                 ),
@@ -427,6 +428,8 @@ class AgentOrchestrator:
                     "result": json.dumps(call.result, default=str),
                     "error": call.error,
                     "latency_ms": call.latency_ms,
+                    "user_created_at": user_created_at,
+                    "offset_secs": 0.001 * (idx + 1),
                 },
             )
 
