@@ -1,4 +1,4 @@
-.PHONY: up down migrate seed ingest embed eval agent-eval test lint format
+.PHONY: up down migrate seed ingest embed eval agent-eval judge-eval ci-gate test lint format
 
 up:
 	docker compose up -d
@@ -23,6 +23,12 @@ eval:
 
 agent-eval:
 	python -m evals.agent_eval
+
+judge-eval:
+	python -m evals.judge
+
+ci-gate:
+	python -m evals.ci_gate
 
 test:
 	pytest

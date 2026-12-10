@@ -51,6 +51,12 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.openai.com/v1/chat/completions"
     llm_model: str = "gpt-4o-mini"
 
+    # Dedicated LLM-as-Judge config (defaults to LLM_* if unset)
+    judge_llm_provider: str | None = None
+    judge_llm_model: str | None = None
+    judge_llm_api_key: str | None = Field(default=None, repr=False)
+    judge_llm_base_url: str | None = None
+
     # Optional job board ingestion credentials
     adzuna_app_id: str | None = None
     adzuna_app_key: str | None = Field(default=None, repr=False)
