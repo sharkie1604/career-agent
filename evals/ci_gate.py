@@ -9,6 +9,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import structlog
 from sqlalchemy import Engine, text
@@ -54,8 +55,12 @@ def _ensure_eval_fixtures_loaded(engine: Engine) -> None:
 
     logger.info("ci_gate_hydrating_frozen_fixtures", rel_count=rel_count, job_count=job_count)
     restore_snapshot(engine=engine, seed_queries=True)
-    labels = load_labels_jsonl(DEFAULT_LABELS_PATH)
+    raw_labels = load_labels_jsonl(DEFAULT_LABELS_PATH)
     with engine.begin() as conn:
+        existing_job_ids = {
+            UUID(str(r[0])) for r in conn.execute(text("SELECT id FROM jobs")).fetchall()
+        }
+        labels = [lbl for lbl in raw_labels if lbl.job_id in existing_job_ids]
         upsert_labels_to_db(conn, labels)
 
 

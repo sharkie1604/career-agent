@@ -119,6 +119,51 @@ _BASE_FIXTURE_JOBS: tuple[_SeedFixtureJob, ...] = (
         skills=["Python", "PostgreSQL", "Docker"],
     ),
     _SeedFixtureJob(
+        external_id="py-remote-api-03",
+        company_name="NebulaStack",
+        title="Remote Python Backend Developer",
+        description_text=(
+            "Build scalable Python FastAPI services and PostgreSQL schemas in a remote team."
+        ),
+        location_raw="Remote, India",
+        city="Hyderabad",
+        country="India",
+        remote_type="remote",
+        employment_type="full_time",
+        seniority="mid",
+        skills=["Python", "FastAPI", "PostgreSQL"],
+    ),
+    _SeedFixtureJob(
+        external_id="py-remote-infra-04",
+        company_name="OrbitCloud",
+        title="Python Systems Backend Engineer",
+        description_text=(
+            "Develop distributed Python backend microservices and PostgreSQL storage layers."
+        ),
+        location_raw="Remote",
+        city="Pune",
+        country="India",
+        remote_type="remote",
+        employment_type="full_time",
+        seniority="mid",
+        skills=["Python", "PostgreSQL", "Redis"],
+    ),
+    _SeedFixtureJob(
+        external_id="py-remote-data-05",
+        company_name="VectorForge",
+        title="Remote Backend Engineer (Python)",
+        description_text=(
+            "Implement Python API backends and asynchronous PostgreSQL workers."
+        ),
+        location_raw="Remote, India",
+        city="Bengaluru",
+        country="India",
+        remote_type="remote",
+        employment_type="full_time",
+        seniority="junior",
+        skills=["Python", "PostgreSQL", "Docker"],
+    ),
+    _SeedFixtureJob(
         external_id="py-remote-acme",
         company_name="Acme Corp",
         title="Remote Python Platform Developer",
