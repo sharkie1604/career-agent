@@ -129,6 +129,14 @@ class JobCard(BaseModel):
     why_match: str = Field(..., min_length=1)
     gaps: str | None = None
     match_score: int = Field(..., ge=0, le=100)
+    title: str | None = None
+    company_name: str | None = None
+    location_raw: str | None = None
+    remote_type: str | None = None
+    employment_type: str | None = None
+    seniority: str | None = None
+    skills: list[str] = Field(default_factory=list)
+    apply_url: str | None = None
 
 
 class FinalAnswer(BaseModel):

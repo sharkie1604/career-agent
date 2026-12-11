@@ -59,6 +59,10 @@ _CORP_SUFFIX_RE = re.compile(
 )
 _TITLE_PARENS_RE = re.compile(r"\([^)]*\)|\[[^\]]*\]")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_SENIOR_TITLE_RE = re.compile(
+    r"\b(?:staff|principal|lead|director|vp|manager|architect|senior|sr\.?)\b",
+    re.IGNORECASE,
+)
 
 FETCH_JOB_EMBEDDINGS_SQL = text(
     """
@@ -107,6 +111,8 @@ class ScoringWeights(BaseModel):
     penalty_disliked_company: float = Field(default=0.50, ge=0.0)
     penalty_excluded_keyword: float = Field(default=0.35, ge=0.0)
     penalty_dismissed_job: float = Field(default=1.00, ge=0.0)
+    penalty_seniority_mismatch: float = Field(default=0.45, ge=0.0)
+    penalty_strict_remote_mismatch: float = Field(default=0.45, ge=0.0)
 
 
 class RankingContext(BaseModel):
@@ -118,6 +124,7 @@ class RankingContext(BaseModel):
     preferred_locations: list[str] = Field(default_factory=list)
     target_location: str | None = None
     remote_preference: str | None = None
+    strict_remote: bool = False
     target_seniority: str | None = None
     dismissed_job_ids: set[UUID] = Field(default_factory=set)
     disliked_companies: set[str] = Field(default_factory=set)
@@ -378,10 +385,12 @@ def compute_penalties(
     company_name: str,
     title: str,
     description_text: str,
+    job_seniority: str = "unknown",
+    job_remote_type: str = "unknown",
     context: RankingContext,
     weights: ScoringWeights,
 ) -> float:
-    """Compute non-negative penalty for disliked companies, dismissed jobs, or soft exclusions."""
+    """Compute non-negative penalty for disliked companies, dismissed jobs, or strict mismatches."""
     penalty = 0.0
     disliked = {c.strip().lower() for c in context.disliked_companies if c and c.strip()}
     if company_name.strip().lower() in disliked:
@@ -396,6 +405,21 @@ def compute_penalties(
         if cleaned and cleaned in haystack:
             penalty += weights.penalty_excluded_keyword
             break
+
+    target_sen = (context.target_seniority or "").strip().lower()
+    job_sen = job_seniority.strip().lower()
+    if target_sen == "intern" and (
+        job_sen in {"senior", "lead"} or _SENIOR_TITLE_RE.search(title) is not None
+    ):
+        penalty += weights.penalty_seniority_mismatch
+
+    pref_remote = (context.remote_preference or "").strip().lower()
+    if (
+        context.strict_remote
+        and pref_remote in {"remote", "hybrid", "onsite"}
+        and job_remote_type.strip().lower() != pref_remote
+    ):
+        penalty += weights.penalty_strict_remote_mismatch
 
     return penalty
 
@@ -470,6 +494,8 @@ def score_candidates(
             company_name=cand.company_name,
             title=cand.title,
             description_text=cand.description_text,
+            job_seniority=cand.seniority,
+            job_remote_type=cand.remote_type,
             context=ctx,
             weights=w,
         )

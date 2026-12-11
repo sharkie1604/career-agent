@@ -333,6 +333,10 @@ def hybrid_search(
         for filter_name in RELAXATION_ORDER:
             if getattr(active_filters, filter_name) is None:
                 continue
+            # Preserve explicit strict_remote_type whenever at least 1 strict match exists so
+            # onsite/unknown jobs never dilute an explicit remote-only / onsite-only request.
+            if filter_name == "strict_remote_type" and len(fused) >= 1:
+                continue
             setattr(active_filters, filter_name, None)
             relaxed_filters.append(filter_name)
 

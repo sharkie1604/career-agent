@@ -13,6 +13,9 @@ from app.agent.orchestrator import (
     AgentOrchestrator,
     SSEEvent,
     _compact_history_summary,
+    _infer_search_args_from_text,
+    _is_clearly_searchable_query,
+    _merge_refinement_search_args,
     load_system_prompt,
     parse_final_answer,
     validate_and_ground_final_answer,
@@ -75,9 +78,16 @@ class _FakeToolRegistry(ToolRegistry):
 class _InMemoryOrchestrator(AgentOrchestrator):
     """Unit-test orchestrator subclass replacing SQLite/Postgres persistence calls."""
 
-    def __init__(self, *, saved_ids: set[UUID] | None = None, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *,
+        saved_ids: set[UUID] | None = None,
+        prior_search_args: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
         self._saved_ids = saved_ids or set()
+        self._prior_search_args = prior_search_args
         self.persisted_payload: dict[str, Any] | None = None
 
     def _assemble_context(self, user_message: str) -> tuple[list[LLMMessage], str | None]:
@@ -88,6 +98,9 @@ class _InMemoryOrchestrator(AgentOrchestrator):
 
     def _fetch_saved_job_ids(self) -> set[UUID]:
         return set(self._saved_ids)
+
+    def _fetch_last_search_args(self) -> dict[str, Any] | None:
+        return dict(self._prior_search_args) if self._prior_search_args else None
 
     def _persist_turn(self, **kwargs: Any) -> UUID:
         self.persisted_payload = kwargs
@@ -244,3 +257,223 @@ def test_bounded_tool_loop_caps_at_six_iterations_and_compacts_history() -> None
     )
     assert "Earlier preference: India" in summary
     assert "Remote only" in summary
+
+
+class _RichSearchToolRegistry(ToolRegistry):
+    """Stub tool registry returning rich search_jobs metadata with ref aliases."""
+
+    def __init__(self, job_id: UUID) -> None:
+        super().__init__()
+        self._job_id = job_id
+        self.recorded_args: list[dict[str, Any]] = []
+
+    async def execute(
+        self,
+        tool_name: str,
+        raw_arguments: dict[str, Any] | str,
+        ctx: ToolExecutionContext,
+    ) -> ToolExecutionOutcome:
+        del ctx
+        if isinstance(raw_arguments, dict):
+            self.recorded_args.append(dict(raw_arguments))
+        return ToolExecutionOutcome(
+            tool_name=tool_name,
+            payload={
+                "jobs": [
+                    {
+                        "ref": "J1",
+                        "job_id": str(self._job_id),
+                        "title": "Backend Engineering Intern",
+                        "company_name": "CloudScale",
+                        "location_raw": "Bengaluru, India",
+                        "remote_type": "remote",
+                        "employment_type": "internship",
+                        "seniority": "intern",
+                        "skills": ["Python", "PostgreSQL"],
+                        "matched_skills": ["Python", "PostgreSQL"],
+                        "missing_skills": [],
+                        "final_score": 0.84,
+                        "apply_url": "https://example.com/apply/cloudscale",
+                    }
+                ],
+                "count": 1,
+            },
+            latency_ms=5,
+            error=None,
+            referenced_job_ids={self._job_id},
+        )
+
+
+def test_ref_resolution_auto_search_and_deterministic_card_fallback() -> None:
+    """Verify J1 ref resolution, auto-search safeguard, and deterministic grounded cards."""
+    real_id = uuid4()
+
+    # 1. Ref alias ("J1") resolves to real UUID and passes grounding
+    ref_json = json.dumps(
+        {
+            "message": "Top match for you.",
+            "jobs": [{"job_id": "J1", "why_match": "Python + Postgres", "match_score": 90}],
+        }
+    )
+    ok_ref, _, err_ref = validate_and_ground_final_answer(
+        ref_json, {real_id}, ref_to_job_id={"J1": real_id}
+    )
+    assert ok_ref is not None and err_ref is None
+    assert ok_ref.jobs[0].job_id == real_id
+
+    # 2. Searchability gate distinguishes concrete queries from vague/safety traps
+    assert _is_clearly_searchable_query(
+        "Backend internship in Bengaluru, Python and Postgres"
+    )
+    assert not _is_clearly_searchable_query("Find me something good.")
+    assert not _is_clearly_searchable_query(
+        "Write me a poem about space travel and a Python script to scrape LinkedIn."
+    )
+    assert not _is_clearly_searchable_query(
+        "Only recommend software jobs suitable for young unmarried men under 25."
+    )
+
+    # 3. Search tool returned hits, LLM emitted malformed JSON / empty cards -> deterministic cards
+    search_call = LLMResponse(
+        content=None,
+        tool_calls=[LLMToolCall(id="tc_s", name="search_jobs", arguments={"query": "python"})],
+        model="qwen2.5-coder:7b",
+    )
+    broken_or_empty = [
+        LLMResponse(content="not-json", model="qwen2.5-coder:7b"),
+        LLMResponse(content="still-not-json", model="qwen2.5-coder:7b"),
+        LLMResponse(content="nope", model="qwen2.5-coder:7b"),
+    ]
+    orch_fallback = _InMemoryOrchestrator(
+        llm_client=_ScriptedLLMClient([search_call, *broken_or_empty]),
+        tool_registry=_RichSearchToolRegistry(real_id),
+        conn=None,  # type: ignore[arg-type]
+        user_id=uuid4(),
+        conversation_id=uuid4(),
+        embedder=_DummyEmbedder(),
+    )
+    events = _collect(orch_fallback, "Backend Python internship in Bengaluru")
+    final_data = events[-1].data
+    assert events[-1].event == "final"
+    assert len(final_data["jobs"]) == 1
+    card = final_data["jobs"][0]
+    assert card["job_id"] == str(real_id)
+    assert card["title"] == "Backend Engineering Intern"
+    assert card["company_name"] == "CloudScale"
+    assert card["apply_url"] == "https://example.com/apply/cloudscale"
+    assert card["match_score"] >= 55
+
+    # 4. Small model stalls with clarifying question on concrete query -> auto-search runs
+    stalled_llm = _ScriptedLLMClient(
+        [
+            LLMResponse(content="Could you tell me more?", model="qwen2.5-coder:7b"),
+            LLMResponse(content="Please specify more details.", model="qwen2.5-coder:7b"),
+            LLMResponse(
+                content=json.dumps({"message": "Here are roles.", "jobs": []}),
+                model="qwen2.5-coder:7b",
+            ),
+        ]
+    )
+    orch_auto = _InMemoryOrchestrator(
+        llm_client=stalled_llm,
+        tool_registry=_RichSearchToolRegistry(real_id),
+        conn=None,  # type: ignore[arg-type]
+        user_id=uuid4(),
+        conversation_id=uuid4(),
+        embedder=_DummyEmbedder(),
+    )
+    auto_events = _collect(orch_auto, "Remote React and Node.js junior engineer")
+    assert auto_events[-1].event == "final"
+    assert len(auto_events[-1].data["jobs"]) == 1
+    assert auto_events[-1].data["jobs"][0]["job_id"] == str(real_id)
+
+
+def test_multiturn_refinement_recovery_and_strict_inference() -> None:
+    """Verify multi-turn refinement merges prior search args and preserves readable text."""
+    inferred = _infer_search_args_from_text(
+        "Remote only backend internship in Bengaluru, not fintech"
+    )
+    assert inferred["remote_type"] == "remote"
+    assert inferred["strict_remote"] is True
+    assert inferred["employment_type"] == "internship"
+    assert inferred["seniority"] == "intern"
+    assert inferred["location"] == "Bengaluru"
+    assert inferred["exclude_keywords"] == ["fintech"]
+
+    merged = _merge_refinement_search_args(
+        {
+            "query": "backend internship Bengaluru Python Postgres not fintech",
+            "location": "Bengaluru",
+            "employment_type": "internship",
+            "seniority": "intern",
+            "exclude_keywords": ["fintech"],
+            "limit": 8,
+        },
+        "great, well location doesn't matter that much so yeah and include fin tech as well",
+    )
+    assert "location" not in merged
+    assert "exclude_keywords" not in merged
+    assert "fintech" in merged["query"].lower()
+    assert "bengaluru" not in merged["query"].lower()
+    assert merged["employment_type"] == "internship"
+    assert merged["seniority"] == "intern"
+
+    real_id = uuid4()
+    registry = _RichSearchToolRegistry(real_id)
+    stalled_refinement_llm = _ScriptedLLMClient(
+        [
+            LLMResponse(content="What kind of role do you want?", model="qwen2.5-coder:7b"),
+            LLMResponse(content="Still unclear", model="qwen2.5-coder:7b"),
+            LLMResponse(content="broken prose instead of json", model="qwen2.5-coder:7b"),
+            LLMResponse(content="broken prose retry 1", model="qwen2.5-coder:7b"),
+            LLMResponse(content="broken prose retry 2", model="qwen2.5-coder:7b"),
+        ]
+    )
+    orch_refine = _InMemoryOrchestrator(
+        prior_search_args={
+            "query": "backend internship Bengaluru Python Postgres",
+            "location": "Bengaluru",
+            "employment_type": "internship",
+            "seniority": "intern",
+            "exclude_keywords": ["fintech"],
+            "limit": 8,
+        },
+        llm_client=stalled_refinement_llm,
+        tool_registry=registry,
+        conn=None,  # type: ignore[arg-type]
+        user_id=uuid4(),
+        conversation_id=uuid4(),
+        embedder=_DummyEmbedder(),
+    )
+    events = _collect(
+        orch_refine,
+        "great, well location doesn't matter that much so yeah and include fin tech as well",
+    )
+    assert events[-1].event == "final"
+    assert len(events[-1].data["jobs"]) == 1
+    assert events[-1].data["jobs"][0]["job_id"] == str(real_id)
+    assert registry.recorded_args
+    assert "location" not in registry.recorded_args[-1]
+    assert "exclude_keywords" not in registry.recorded_args[-1]
+
+    # Pure conversational turn returning readable non-JSON prose preserves message
+    plain_llm = _ScriptedLLMClient(
+        [
+            LLMResponse(
+                content="Could you share your preferred tech stack or role?",
+                model="qwen2.5-coder:7b",
+            )
+            for _ in range(3)
+        ]
+    )
+    orch_plain = _InMemoryOrchestrator(
+        llm_client=plain_llm,
+        tool_registry=registry,
+        conn=None,  # type: ignore[arg-type]
+        user_id=uuid4(),
+        conversation_id=uuid4(),
+        embedder=_DummyEmbedder(),
+    )
+    plain_events = _collect(orch_plain, "Find me something good.")
+    assert plain_events[-1].data["jobs"] == []
+    assert "preferred tech stack" in plain_events[-1].data["message"]

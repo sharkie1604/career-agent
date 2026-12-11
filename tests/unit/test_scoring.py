@@ -229,3 +229,27 @@ def test_diversity_collapses_near_duplicates_and_caps_per_company() -> None:
 
     with pytest.raises(ValueError, match="positive"):
         apply_diversity_and_dedupe(scored, max_per_company=0)
+
+
+def test_strict_intern_and_remote_penalties() -> None:
+    """Verify intern searches penalize staff/senior roles and strict remote penalizes unknown."""
+    intern_cand = _make_fused(
+        title="Backend Engineering Intern",
+        remote_type="remote",
+        seniority="intern",
+        rrf_norm=0.75,
+    )
+    staff_cand = _make_fused(
+        title="Staff Backend Developer",
+        remote_type="unknown",
+        seniority="lead",
+        rrf_norm=0.95,
+    )
+    ctx = RankingContext(
+        target_seniority="intern",
+        remote_preference="remote",
+        strict_remote=True,
+    )
+    scored = score_candidates([staff_cand, intern_cand], context=ctx)
+    assert scored[0].job_id == intern_cand.job_id
+    assert scored[1].component_scores["penalties"] >= 0.85

@@ -1,19 +1,15 @@
 import { useEffect, useRef, useState } from "react";
+import { ArrowRight, Code2, Database, Layers } from "lucide-react";
 import {
-  ArrowRight,
-  ArrowUpRight,
-  Code2,
-  Database,
-  Layers,
-  SlidersHorizontal,
-} from "lucide-react";
+  FrogMascot,
+  type FrogMascotState,
+} from "@/components/ui/ai-agent-mascot";
 import { hasUsableByokConfig, type ByokConfig } from "../lib/byok";
-import { AgentMascot, type MascotState } from "./AgentMascot";
-import { ThinkingOrb, type OrbMode } from "./ThinkingOrb";
 
 interface StarterWorkspaceProps {
   byokConfig: ByokConfig | null;
   onOpenByok: () => void;
+  onSubmitQuery: (query: string) => void;
 }
 
 const EXAMPLE_CHIPS: ReadonlyArray<{
@@ -42,32 +38,19 @@ const EXAMPLE_CHIPS: ReadonlyArray<{
 export function StarterWorkspace({
   byokConfig,
   onOpenByok,
+  onSubmitQuery,
 }: StarterWorkspaceProps) {
   const [prompt, setPrompt] = useState("");
-  const [submitNotice, setSubmitNotice] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const hasKey = hasUsableByokConfig(byokConfig);
   const isTyping = prompt.trim().length > 0;
-  const isQueued = Boolean(submitNotice);
 
-  const orbMode: OrbMode = isQueued
-    ? "thinking"
+  const frogState: FrogMascotState = !hasKey
+    ? "limit"
     : isTyping
-      ? "typing"
-      : "idle";
-
-  const orbIntensity = isQueued
-    ? 1
-    : Math.min(1, prompt.trim().length / 72);
-
-  const mascotState: MascotState = !hasKey
-    ? "needs-key"
-    : isQueued
       ? "thinking"
-      : isTyping
-        ? "typing"
-        : "ready";
+      : "idle";
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
@@ -82,20 +65,31 @@ export function StarterWorkspace({
 
   function handleSelectExample(query: string) {
     setPrompt(query);
-    setSubmitNotice(null);
     textareaRef.current?.focus();
   }
 
-  function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!prompt.trim()) return;
+  function submitCurrentPrompt() {
+    const trimmed = prompt.trim();
+    if (!trimmed) return;
     if (!hasKey) {
       onOpenByok();
       return;
     }
-    setSubmitNotice(
-      "Query structured and queued. Live SSE streaming lands in Task 11.2.",
-    );
+    onSubmitQuery(trimmed);
+  }
+
+  function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    submitCurrentPrompt();
+  }
+
+  function handleTextareaKeyDown(
+    event: React.KeyboardEvent<HTMLTextAreaElement>,
+  ) {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      submitCurrentPrompt();
+    }
   }
 
   return (
@@ -108,7 +102,9 @@ export function StarterWorkspace({
 
         <h1 className="hero-headline">
           <span className="hero-headline-primary">Search verified roles</span>
-          <span className="hero-headline-muted">by stack &amp; constraints.</span>
+          <span className="hero-headline-muted">
+            by stack &amp; constraints.
+          </span>
         </h1>
 
         <p className="hero-subtitle">
@@ -117,6 +113,21 @@ export function StarterWorkspace({
         </p>
 
         <form className="composer-box" onSubmit={handleSubmit}>
+          <div className="composer-top">
+            <span className="composer-top-meta" translate="no">
+              {byokConfig
+                ? `${byokConfig.provider} · ${byokConfig.model}`
+                : "CAREERAGENT"}
+            </span>
+            <button
+              type="button"
+              className="composer-model-trigger mono"
+              onClick={onOpenByok}
+            >
+              {hasKey ? "BYOK READY" : "SET KEY IN SETTINGS"}
+            </button>
+          </div>
+
           <label htmlFor="job-search-prompt" className="skip-link">
             Job search prompt
           </label>
@@ -126,23 +137,19 @@ export function StarterWorkspace({
             name="prompt"
             className="composer-textarea"
             value={prompt}
-            onChange={(e) => {
-              setPrompt(e.target.value);
-              if (submitNotice) setSubmitNotice(null);
-            }}
+            onChange={(e) => setPrompt(e.target.value)}
+            onKeyDown={handleTextareaKeyDown}
             placeholder="Describe your target role, stack, location, or exclusions…"
             rows={3}
           />
 
           <div className="composer-toolbar">
             <div className="composer-toolbar-left">
-              <AgentMascot
-                state={mascotState}
-                byokConfig={byokConfig}
-                onClick={onOpenByok}
-              />
               <span className="shortcut-kbd" aria-hidden="true">
                 ⌘K
+              </span>
+              <span className="composer-top-meta" translate="no">
+                ENTER TO SEARCH
               </span>
             </div>
 
@@ -156,17 +163,6 @@ export function StarterWorkspace({
             </button>
           </div>
         </form>
-
-        {submitNotice && (
-          <p
-            className="status-feedback status-feedback--success"
-            role="status"
-            aria-live="polite"
-            style={{ width: "100%", marginTop: "12px", marginBottom: 0 }}
-          >
-            {submitNotice}
-          </p>
-        )}
 
         <div className="examples-grid" aria-label="Example job search queries">
           {EXAMPLE_CHIPS.map((chip) => (
@@ -204,53 +200,38 @@ export function StarterWorkspace({
             </button>
           ))}
         </div>
-
-        {!hasKey && (
-          <div className="byok-strip" role="region" aria-label="BYOK setup notice">
-            <div className="byok-strip-content">
-              <span className="byok-strip-kicker" translate="no">
-                02 / ACTIVE BYOK ENGINE
-              </span>
-              <p className="byok-strip-text">
-                API keys stay in this browser’s{" "}
-                <code className="mono">localStorage</code> and travel only via
-                request headers.
-              </p>
-              <div className="byok-strip-links">
-                <a
-                  className="inline-link"
-                  href="https://aistudio.google.com/app/apikey"
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  <span>Google AI Studio</span>
-                  <ArrowUpRight size={12} strokeWidth={1.5} aria-hidden="true" />
-                </a>
-                <a
-                  className="inline-link"
-                  href="https://console.groq.com/keys"
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  <span>Groq Console</span>
-                  <ArrowUpRight size={12} strokeWidth={1.5} aria-hidden="true" />
-                </a>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={onOpenByok}
-            >
-              <SlidersHorizontal size={13} strokeWidth={1.5} aria-hidden="true" />
-              <span>Configure key</span>
-            </button>
-          </div>
-        )}
       </div>
 
-      <ThinkingOrb mode={orbMode} intensity={orbIntensity} hasKey={hasKey} />
+      <div className="hero-mascot-col">
+        <FrogMascot
+          state={frogState}
+          size={240}
+          name="CareerAgent"
+          followPointer
+          statusLabels={{
+            idle: "Ready to search",
+            thinking: "Reading prompt…",
+            limit: "Configure API key",
+          }}
+        />
+
+        <div className="hero-mascot-telemetry">
+          <span className="composer-top-meta" translate="no">
+            {hasKey
+              ? "HYBRID RRF + PGVECTOR READY"
+              : "SET BYOK KEY TO START"}
+          </span>
+          {!hasKey && (
+            <button
+              type="button"
+              className="btn btn-sm btn-secondary"
+              onClick={onOpenByok}
+            >
+              Configure Key
+            </button>
+          )}
+        </div>
+      </div>
     </section>
   );
 }

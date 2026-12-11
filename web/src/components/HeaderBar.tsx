@@ -1,4 +1,4 @@
-import { KeyRound, RotateCcw, SlidersHorizontal } from "lucide-react";
+import { KeyRound, Plus, RotateCcw, SlidersHorizontal } from "lucide-react";
 import { hasUsableByokConfig, type ByokConfig } from "../lib/byok";
 import type { HealthResponse } from "../lib/api";
 
@@ -10,6 +10,9 @@ interface HeaderBarProps {
   health: HealthResponse | null;
   healthError: boolean;
   byokConfig: ByokConfig | null;
+  showNewSearch: boolean;
+  savedCount?: number;
+  onNewSearch: () => void;
   onOpenByok: () => void;
   onRequestReset: () => void;
 }
@@ -26,6 +29,9 @@ export function HeaderBar({
   health,
   healthError,
   byokConfig,
+  showNewSearch,
+  savedCount,
+  onNewSearch,
   onOpenByok,
   onRequestReset,
 }: HeaderBarProps) {
@@ -116,12 +122,28 @@ export function HeaderBar({
               className="nav-tab"
               onClick={() => onSelectTab(tab.id)}
             >
-              {tab.label}
+              <span>{tab.label}</span>
+              {tab.id === "saved" &&
+                typeof savedCount === "number" &&
+                savedCount > 0 && (
+                  <span className="tab-count">{savedCount}</span>
+                )}
             </button>
           ))}
         </nav>
 
         <div className="header-actions">
+          {showNewSearch && (
+            <button
+              type="button"
+              className="new-search-btn"
+              onClick={onNewSearch}
+            >
+              <Plus size={13} strokeWidth={1.75} aria-hidden="true" />
+              <span>New Search</span>
+            </button>
+          )}
+
           <button
             type="button"
             className={hasKey ? "byok-pill" : "byok-pill byok-pill--unset"}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -92,29 +93,47 @@ def _compute_missing_skills(
     return missing
 
 
+_STRICT_REMOTE_QUERY_RE = re.compile(
+    r"\b(?:remote\s+only|only\s+remote|strictly\s+remote)\b",
+    re.IGNORECASE,
+)
+
+
 def _handle_search_jobs(
     args: SearchJobsArgs,
     ctx: ToolExecutionContext,
 ) -> tuple[dict[str, Any], set[UUID]]:
     base_ctx = get_user_ranking_context(ctx.conn, ctx.user_id)
 
+    effective_strict_remote = args.strict_remote or bool(
+        _STRICT_REMOTE_QUERY_RE.search(args.query)
+    )
+    effective_remote_type = args.remote_type or (
+        "remote" if effective_strict_remote else None
+    )
+    effective_seniority = (
+        args.seniority
+        or ("intern" if args.employment_type == "internship" else None)
+        or base_ctx.target_seniority
+    )
+
     filters = HardFilters(
         exclude_companies=args.exclude_companies,
         exclude_keywords=args.exclude_keywords,
         dismissed_job_ids=list(base_ctx.dismissed_job_ids),
         posted_within_days=args.posted_within_days,
-        strict_remote_type=args.remote_type if args.strict_remote else None,
+        strict_remote_type=effective_remote_type if effective_strict_remote else None,
         strict_employment_type=args.employment_type,
-        # Keep seniority as Stage 3 soft boost rather than hard SQL filter.
-        strict_seniority=None,
+        strict_seniority="intern" if effective_seniority == "intern" else None,
     )
 
     merged_ctx = base_ctx.model_copy(
         update={
             "must_have_skills": args.must_have_skills,
             "target_location": args.location or base_ctx.target_location,
-            "remote_preference": args.remote_type or base_ctx.remote_preference,
-            "target_seniority": args.seniority or base_ctx.target_seniority,
+            "remote_preference": effective_remote_type or base_ctx.remote_preference,
+            "strict_remote": effective_strict_remote,
+            "target_seniority": effective_seniority,
             "exclude_keywords": args.exclude_keywords,
         }
     )
@@ -135,7 +154,7 @@ def _handle_search_jobs(
     jobs_out: list[dict[str, Any]] = []
     referenced_ids: set[UUID] = set()
 
-    for cand in resp.results:
+    for idx, cand in enumerate(resp.results, start=1):
         referenced_ids.add(cand.job_id)
         missing = _compute_missing_skills(
             combined_target_skills,
@@ -144,6 +163,7 @@ def _handle_search_jobs(
         )
         jobs_out.append(
             {
+                "ref": f"J{idx}",
                 "job_id": str(cand.job_id),
                 "title": cand.title,
                 "company_name": cand.company_name,
@@ -273,11 +293,12 @@ def _handle_find_similar_jobs(
 
     similar: list[dict[str, Any]] = []
     referenced_ids: set[UUID] = set()
-    for r in rows:
+    for idx, r in enumerate(rows, start=1):
         jid = UUID(str(r.job_id))
         referenced_ids.add(jid)
         similar.append(
             {
+                "ref": f"J{idx}",
                 "job_id": str(jid),
                 "title": str(r.title),
                 "company_name": str(r.company_name),
