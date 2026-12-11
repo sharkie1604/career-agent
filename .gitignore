@@ -34,5 +34,6 @@ MEMORY.md
 NOTES.md
 INTERVIEW.md
 .agent/
+.agents/
 .antigravity/
 *.rules.md

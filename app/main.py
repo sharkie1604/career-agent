@@ -3,6 +3,7 @@
 from typing import Literal
 
 from fastapi import FastAPI, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -40,6 +41,23 @@ def create_app() -> FastAPI:
     )
     application.state.embedder = None
     application.add_middleware(BYOKKeyScrubbingMiddleware)
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        ],
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-LLM-API-Key",
+            "X-LLM-Provider",
+            "X-LLM-Model",
+            "X-LLM-Base-Url",
+        ],
+    )
 
     application.include_router(auth_router)
     application.include_router(profile_router)

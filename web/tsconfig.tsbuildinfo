@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/vite-env.d.ts","./src/components/agentmascot.tsx","./src/components/byokmodal.tsx","./src/components/confirmresetmodal.tsx","./src/components/headerbar.tsx","./src/components/starterworkspace.tsx","./src/components/thinkingorb.tsx","./src/lib/api.ts","./src/lib/byok.ts"],"version":"5.9.3"}
