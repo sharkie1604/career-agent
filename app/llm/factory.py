@@ -11,14 +11,24 @@ from app.llm.providers import AnthropicClient, GeminiClient, OpenAICompatibleCli
 DEFAULT_MODELS_BY_PROVIDER: dict[str, str] = {
     "openai": "gpt-4o-mini",
     "gemini": "gemini-2.5-flash",
-    "groq": "llama-3.3-70b-versatile",
-    "anthropic": "claude-3-5-haiku-latest",
+    "groq": "openai/gpt-oss-120b",
+    "anthropic": "claude-haiku-5-5",
     "openrouter": "openai/gpt-4o-mini",
 }
 
 SUPPORTED_PROVIDERS: frozenset[str] = frozenset(
     (*DEFAULT_MODELS_BY_PROVIDER.keys(), "ollama")
 )
+
+
+def _is_local_ollama_url(url: str) -> bool:
+    lowered = url.strip().lower()
+    return (
+        ":11434" in lowered
+        or lowered.startswith("http://localhost")
+        or lowered.startswith("http://127.0.0.1")
+        or lowered.startswith("http://0.0.0.0")
+    )
 
 
 def create_llm_client(
@@ -48,6 +58,14 @@ def create_llm_client(
         else DEFAULT_MODELS_BY_PROVIDER[norm_provider]
     )
 
+    resolved_base_url = (base_url or "").strip() or None
+    if (
+        norm_provider != "ollama"
+        and resolved_base_url is not None
+        and _is_local_ollama_url(resolved_base_url)
+    ):
+        resolved_base_url = None
+
     resolved_key = (api_key or "").strip()
     if not resolved_key:
         if norm_provider == "ollama":
@@ -64,7 +82,7 @@ def create_llm_client(
         return GeminiClient(
             api_key=resolved_key,
             model=resolved_model,
-            base_url=base_url,
+            base_url=resolved_base_url,
             transport=transport,
             max_attempts=max_attempts,
             retry_wait_initial=retry_wait_initial,
@@ -73,7 +91,7 @@ def create_llm_client(
         return AnthropicClient(
             api_key=resolved_key,
             model=resolved_model,
-            base_url=base_url,
+            base_url=resolved_base_url,
             transport=transport,
             max_attempts=max_attempts,
             retry_wait_initial=retry_wait_initial,
@@ -82,7 +100,7 @@ def create_llm_client(
         provider=norm_provider,
         api_key=resolved_key,
         model=resolved_model,
-        base_url=base_url,
+        base_url=resolved_base_url,
         transport=transport,
         max_attempts=max_attempts,
         retry_wait_initial=retry_wait_initial,

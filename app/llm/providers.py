@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -20,6 +21,7 @@ from app.llm.base import (
     LLMToolCall,
     LLMToolSpec,
     LLMUsage,
+    normalize_tool_schema,
 )
 
 OPENAI_COMPATIBLE_BASE_URLS: dict[str, str] = {
@@ -33,6 +35,35 @@ DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 
 _DEFAULT_TIMEOUT = httpx.Timeout(timeout=60.0, connect=5.0)
+_SUPPORTS_JSON_SCHEMA_RESPONSE_FORMAT = frozenset({"openai"})
+_OPENAI_REASONING_PREFIXES = ("o1", "o3", "o4", "gpt-5")
+
+_GEMINI_UNSUPPORTED_SCHEMA_KEYS = frozenset(
+    {
+        "additionalProperties",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minItems",
+        "maxItems",
+        "minLength",
+        "maxLength",
+        "pattern",
+    }
+)
+_GEMINI_ALLOWED_FORMATS = frozenset(
+    {"enum", "date-time", "float", "double", "int32", "int64", "byte"}
+)
+
+_GROQ_FUNCTION_TAG_PREFIX_RE = re.compile(
+    r"<function=([a-zA-Z0-9_-]+)[>\s(]*",
+    re.IGNORECASE,
+)
+_GROQ_TOOL_CALL_TAG_RE = re.compile(
+    r"<tool_call>\s*(\{.*\})\s*</tool_call>",
+    re.DOTALL | re.IGNORECASE,
+)
 
 
 def _is_retryable_exc(exc: BaseException) -> bool:
@@ -44,25 +75,46 @@ def _is_retryable_exc(exc: BaseException) -> bool:
     return False
 
 
-def _extract_error_message(response: httpx.Response) -> str:
+def _extract_error_details(response: httpx.Response) -> tuple[str, str | None, str | None]:
     try:
         data = response.json()
     except ValueError:
-        return response.text[:300] or f"HTTP {response.status_code}"
+        return (response.text[:300] or f"HTTP {response.status_code}"), None, None
 
     if isinstance(data, dict):
         err = data.get("error")
-        if isinstance(err, dict) and err.get("message"):
-            return str(err["message"])
-        if isinstance(err, str):
-            return err
-        if data.get("message"):
-            return str(data["message"])
-    return response.text[:300] or f"HTTP {response.status_code}"
+        upstream_code: str | None = None
+        failed_generation: str | None = None
+        detail: str | None = None
+
+        if isinstance(err, dict):
+            if err.get("message"):
+                detail = str(err["message"])
+            if err.get("code"):
+                upstream_code = str(err["code"])
+            if err.get("failed_generation") is not None:
+                failed_generation = str(err["failed_generation"])
+        elif isinstance(err, str):
+            detail = err
+
+        if upstream_code is None and data.get("code"):
+            upstream_code = str(data["code"])
+        if failed_generation is None and data.get("failed_generation") is not None:
+            failed_generation = str(data["failed_generation"])
+        if detail is None and data.get("message"):
+            detail = str(data["message"])
+
+        return (
+            detail or response.text[:300] or f"HTTP {response.status_code}",
+            upstream_code,
+            failed_generation,
+        )
+
+    return (response.text[:300] or f"HTTP {response.status_code}"), None, None
 
 
 def _map_http_error(provider: str, response: httpx.Response, api_key: str) -> Exception:
-    detail = _extract_error_message(response)
+    detail, upstream_code, failed_generation = _extract_error_details(response)
     code = response.status_code
     secrets = (api_key,) if api_key else ()
     if code in {401, 403}:
@@ -80,11 +132,16 @@ def _map_http_error(provider: str, response: httpx.Response, api_key: str) -> Ex
             extra_secrets=secrets,
         )
     if 400 <= code < 500:
+        is_tool_use_failed = code == 400 and (
+            upstream_code == "tool_use_failed" or "tool_use_failed" in detail.lower()
+        )
         return LLMInvalidRequestError(
             f"{provider} rejected request ({code}): {detail}",
             provider=provider,
             status_code=code,
+            error_code="tool_use_failed" if is_tool_use_failed else None,
             extra_secrets=secrets,
+            failed_generation=failed_generation,
         )
     return LLMProviderError(
         f"{provider} upstream error ({code}): {detail}",
@@ -104,6 +161,107 @@ def _safe_parse_json_dict(raw: Any) -> dict[str, Any]:
         except ValueError:
             return {"raw": raw}
     return {}
+
+
+def _coerce_json_args_str(raw: Any) -> str:
+    if isinstance(raw, dict):
+        return json.dumps(raw)
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return json.dumps(parsed)
+        except ValueError:
+            pass
+    return json.dumps({})
+
+
+def _extract_first_json_object(raw_text: str) -> dict[str, Any] | None:
+    start = raw_text.find("{")
+    if start == -1:
+        return None
+    try:
+        parsed, _ = json.JSONDecoder().raw_decode(raw_text[start:])
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _recover_groq_failed_generation(
+    failed_generation: str,
+    allowed_tool_names: set[str],
+    model_name: str,
+) -> LLMResponse | None:
+    """Safely parse malformed Groq `<function=...>` tags or JSON from `failed_generation`."""
+    raw = failed_generation.strip()
+    if not raw:
+        return None
+
+    tag_match = _GROQ_FUNCTION_TAG_PREFIX_RE.search(raw)
+    if tag_match:
+        fn_name = tag_match.group(1).strip()
+        args_dict = _extract_first_json_object(raw[tag_match.end() :])
+        if args_dict is not None and (not allowed_tool_names or fn_name in allowed_tool_names):
+            return LLMResponse(
+                content=None,
+                tool_calls=[
+                    LLMToolCall(
+                        id="groq_recovered_1",
+                        name=fn_name,
+                        arguments=args_dict,
+                    )
+                ],
+                model=model_name,
+                finish_reason="tool_calls",
+            )
+
+    tool_tag_match = _GROQ_TOOL_CALL_TAG_RE.search(raw)
+    if tool_tag_match:
+        obj = _extract_first_json_object(tool_tag_match.group(1))
+        if obj and isinstance(obj.get("name"), str) and isinstance(obj.get("arguments"), dict):
+            fn_name = obj["name"].strip()
+            if not allowed_tool_names or fn_name in allowed_tool_names:
+                return LLMResponse(
+                    content=None,
+                    tool_calls=[
+                        LLMToolCall(
+                            id="groq_recovered_1",
+                            name=fn_name,
+                            arguments=obj["arguments"],
+                        )
+                    ],
+                    model=model_name,
+                    finish_reason="tool_calls",
+                )
+
+    obj = _extract_first_json_object(raw)
+    if obj is not None:
+        if (
+            isinstance(obj.get("name"), str)
+            and isinstance(obj.get("arguments"), dict)
+            and (not allowed_tool_names or obj["name"].strip() in allowed_tool_names)
+        ):
+            return LLMResponse(
+                content=None,
+                tool_calls=[
+                    LLMToolCall(
+                        id="groq_recovered_1",
+                        name=obj["name"].strip(),
+                        arguments=obj["arguments"],
+                    )
+                ],
+                model=model_name,
+                finish_reason="tool_calls",
+            )
+        if isinstance(obj.get("message"), str) and obj["message"].strip():
+            return LLMResponse(
+                content=json.dumps(obj),
+                tool_calls=[],
+                model=model_name,
+                finish_reason="stop",
+            )
+
+    return None
 
 
 class _BaseHTTPClient:
@@ -199,7 +357,7 @@ class OpenAICompatibleClient(_BaseHTTPClient):
         max_attempts: int = 3,
         retry_wait_initial: float = 0.5,
     ) -> None:
-        resolved_base = base_url or OPENAI_COMPATIBLE_BASE_URLS.get(
+        resolved_base = (base_url or "").strip() or OPENAI_COMPATIBLE_BASE_URLS.get(
             provider,
             OPENAI_COMPATIBLE_BASE_URLS["openai"],
         )
@@ -213,16 +371,32 @@ class OpenAICompatibleClient(_BaseHTTPClient):
             retry_wait_initial=retry_wait_initial,
         )
 
-    async def chat(
-        self,
-        messages: list[LLMMessage],
-        tools: list[LLMToolSpec] | None = None,
-        response_schema: type[BaseModel] | None = None,
-        **opts: Any,
-    ) -> LLMResponse:
+    def _format_messages(self, messages: list[LLMMessage]) -> list[dict[str, Any]]:
         formatted_msgs: list[dict[str, Any]] = []
+        tool_name_by_id: dict[str, str] = {}
+
         for msg in messages:
-            item: dict[str, Any] = {"role": msg.role, "content": msg.content}
+            if msg.role == "tool":
+                resolved_id = msg.tool_call_id or ""
+                item: dict[str, Any] = {
+                    "role": "tool",
+                    "tool_call_id": resolved_id,
+                    "content": msg.content if msg.content is not None else "",
+                }
+                resolved_name = msg.name or tool_name_by_id.get(resolved_id)
+                if resolved_name:
+                    item["name"] = resolved_name
+                formatted_msgs.append(item)
+                continue
+
+            item = {
+                "role": msg.role,
+                "content": (
+                    msg.content
+                    if msg.role == "assistant" and msg.tool_calls
+                    else (msg.content if msg.content is not None else "")
+                ),
+            }
             if msg.tool_calls:
                 item["tool_calls"] = [
                     {
@@ -230,16 +404,35 @@ class OpenAICompatibleClient(_BaseHTTPClient):
                         "type": "function",
                         "function": {
                             "name": tc.name,
-                            "arguments": json.dumps(tc.arguments),
+                            "arguments": _coerce_json_args_str(tc.arguments),
                         },
                     }
                     for tc in msg.tool_calls
+                ]
+                for tc in msg.tool_calls:
+                    if tc.id and tc.name:
+                        tool_name_by_id[tc.id] = tc.name
+            if self.provider == "openrouter" and msg.reasoning_details is not None:
+                item["reasoning_details"] = [
+                    dict(entry) if isinstance(entry, dict) else entry
+                    for entry in msg.reasoning_details
                 ]
             if msg.tool_call_id is not None:
                 item["tool_call_id"] = msg.tool_call_id
             if msg.name is not None:
                 item["name"] = msg.name
             formatted_msgs.append(item)
+
+        return formatted_msgs
+
+    async def chat(
+        self,
+        messages: list[LLMMessage],
+        tools: list[LLMToolSpec] | None = None,
+        response_schema: type[BaseModel] | None = None,
+        **opts: Any,
+    ) -> LLMResponse:
+        formatted_msgs = self._format_messages(messages)
 
         payload: dict[str, Any] = {
             "model": self.model,
@@ -252,33 +445,91 @@ class OpenAICompatibleClient(_BaseHTTPClient):
                     "function": {
                         "name": t.name,
                         "description": t.description,
-                        "parameters": t.parameters,
+                        "parameters": normalize_tool_schema(t.parameters),
                     },
                 }
                 for t in tools
             ]
-        if response_schema is not None:
+        elif (
+            response_schema is not None
+            and self.provider in _SUPPORTS_JSON_SCHEMA_RESPONSE_FORMAT
+        ):
+            # Never combine `response_format` with `tools` across OpenAI-compatible backends.
             payload["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
                     "name": response_schema.__name__,
-                    "schema": response_schema.model_json_schema(),
-                    "strict": True,
+                    "schema": normalize_tool_schema(response_schema.model_json_schema()),
                 },
             }
-        for opt_key in ("temperature", "max_tokens", "top_p"):
-            if opt_key in opts and opts[opt_key] is not None:
-                payload[opt_key] = opts[opt_key]
+
+        token_limit = (
+            opts.get("max_completion_tokens")
+            if opts.get("max_completion_tokens") is not None
+            else opts.get("max_tokens")
+        )
+        if token_limit is not None:
+            if self.provider == "openai":
+                payload["max_completion_tokens"] = int(token_limit)
+            else:
+                payload["max_tokens"] = int(token_limit)
+
+        model_lower = self.model.strip().lower()
+        is_openai_reasoning = (
+            self.provider == "openai" and model_lower.startswith(_OPENAI_REASONING_PREFIXES)
+        )
+        if not is_openai_reasoning:
+            for opt_key in ("temperature", "top_p"):
+                if opt_key in opts and opts[opt_key] is not None:
+                    payload[opt_key] = opts[opt_key]
 
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
         }
-        data = await self._post_json(
-            f"{self.base_url}/chat/completions",
-            headers=headers,
-            payload=payload,
-        )
+        url = f"{self.base_url}/chat/completions"
+        allowed_tools = {t.name for t in tools} if tools else set()
+
+        try:
+            data = await self._post_json(url, headers=headers, payload=payload)
+        except LLMInvalidRequestError as exc:
+            if self.provider != "groq" or exc.error_code != "tool_use_failed":
+                raise
+            if exc.failed_generation:
+                recovered = _recover_groq_failed_generation(
+                    exc.failed_generation,
+                    allowed_tools,
+                    self.model,
+                )
+                if recovered is not None:
+                    return recovered
+            retry_payload = dict(payload)
+            retry_payload["messages"] = [
+                *formatted_msgs,
+                {
+                    "role": "user",
+                    "content": (
+                        "Your previous tool call failed formatting validation. "
+                        "Use native JSON tool calling with valid parameters matching the schema, "
+                        "or respond with a plain JSON FinalAnswer object without XML tags."
+                    ),
+                },
+            ]
+            try:
+                data = await self._post_json(url, headers=headers, payload=retry_payload)
+            except LLMInvalidRequestError as retry_exc:
+                if (
+                    retry_exc.error_code == "tool_use_failed"
+                    and retry_exc.failed_generation
+                ):
+                    recovered = _recover_groq_failed_generation(
+                        retry_exc.failed_generation,
+                        allowed_tools,
+                        self.model,
+                    )
+                    if recovered is not None:
+                        return recovered
+                raise
 
         choices = data.get("choices") or []
         if not choices:
@@ -301,6 +552,13 @@ class OpenAICompatibleClient(_BaseHTTPClient):
                 )
             )
 
+        raw_reasoning = raw_msg.get("reasoning_details")
+        reasoning_details: list[dict[str, Any]] | None = (
+            [dict(entry) if isinstance(entry, dict) else entry for entry in raw_reasoning]
+            if isinstance(raw_reasoning, list)
+            else None
+        )
+
         raw_usage = data.get("usage") or {}
         in_tok = int(raw_usage.get("prompt_tokens") or 0)
         out_tok = int(raw_usage.get("completion_tokens") or 0)
@@ -316,25 +574,45 @@ class OpenAICompatibleClient(_BaseHTTPClient):
                 total_tokens=tot_tok,
             ),
             finish_reason=choice.get("finish_reason"),
+            reasoning_details=reasoning_details,
         )
 
 
-def _sanitize_gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    """Strip JSON Schema keywords (`$defs`, `additionalProperties`) unsupported by Gemini."""
+def _strip_gemini_unsupported_keys(node: Any) -> Any:
+    if isinstance(node, list):
+        return [_strip_gemini_unsupported_keys(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+
     cleaned: dict[str, Any] = {}
-    for k, v in schema.items():
-        if k in {"$schema", "$defs", "additionalProperties", "title"}:
+    for k, v in node.items():
+        if k in _GEMINI_UNSUPPORTED_SCHEMA_KEYS:
             continue
-        if isinstance(v, dict):
-            cleaned[k] = _sanitize_gemini_schema(v)
-        elif isinstance(v, list):
-            cleaned[k] = [
-                _sanitize_gemini_schema(item) if isinstance(item, dict) else item
-                for item in v
-            ]
-        else:
-            cleaned[k] = v
+        if k == "format" and str(v) not in _GEMINI_ALLOWED_FORMATS:
+            continue
+        cleaned[k] = _strip_gemini_unsupported_keys(v)
     return cleaned
+
+
+def _sanitize_gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Normalize schema and strip keywords unsupported by Gemini REST Schema."""
+    normalized = normalize_tool_schema(schema, strip_additional_properties=True)
+    cleaned = _strip_gemini_unsupported_keys(normalized)
+    return cleaned if isinstance(cleaned, dict) else {"type": "object", "properties": {}}
+
+
+def _append_gemini_user_parts(
+    contents: list[dict[str, Any]],
+    new_parts: list[dict[str, Any]],
+) -> None:
+    if (
+        contents
+        and contents[-1].get("role") == "user"
+        and isinstance(contents[-1].get("parts"), list)
+    ):
+        contents[-1]["parts"].extend(new_parts)
+    else:
+        contents.append({"role": "user", "parts": list(new_parts)})
 
 
 class GeminiClient(_BaseHTTPClient):
@@ -350,11 +628,12 @@ class GeminiClient(_BaseHTTPClient):
         max_attempts: int = 3,
         retry_wait_initial: float = 0.5,
     ) -> None:
+        resolved_base = (base_url or "").strip() or DEFAULT_GEMINI_BASE_URL
         super().__init__(
             provider="gemini",
             api_key=api_key,
             model=model,
-            base_url=base_url or DEFAULT_GEMINI_BASE_URL,
+            base_url=resolved_base,
             transport=transport,
             max_attempts=max_attempts,
             retry_wait_initial=retry_wait_initial,
@@ -369,39 +648,105 @@ class GeminiClient(_BaseHTTPClient):
     ) -> LLMResponse:
         system_parts: list[str] = []
         contents: list[dict[str, Any]] = []
+        last_fc_order: list[str] = []
+        id_to_name: dict[str, str] = {}
+        upstream_has_id: dict[str, bool] = {}
 
-        for msg in messages:
+        i = 0
+        while i < len(messages):
+            msg = messages[i]
             if msg.role == "system":
                 if msg.content:
                     system_parts.append(msg.content)
+                i += 1
                 continue
 
             if msg.role == "user":
-                contents.append({"role": "user", "parts": [{"text": msg.content or ""}]})
-            elif msg.role == "assistant":
-                parts: list[dict[str, Any]] = []
-                if msg.content:
-                    parts.append({"text": msg.content})
-                for tc in msg.tool_calls:
-                    parts.append({"functionCall": {"name": tc.name, "args": tc.arguments}})
-                contents.append({"role": "model", "parts": parts or [{"text": ""}]})
-            elif msg.role == "tool":
-                resp_obj = _safe_parse_json_dict(msg.content) if msg.content else {}
-                if not resp_obj and msg.content is not None:
-                    resp_obj = {"output": msg.content}
-                contents.append(
-                    {
-                        "role": "user",
-                        "parts": [
-                            {
-                                "functionResponse": {
-                                    "name": msg.name or msg.tool_call_id or "tool",
-                                    "response": resp_obj,
-                                }
-                            }
-                        ],
-                    }
+                _append_gemini_user_parts(contents, [{"text": msg.content or ""}])
+                i += 1
+                continue
+
+            if msg.role == "assistant":
+                last_fc_order = []
+                if msg.provider_parts:
+                    replayed_parts = [dict(part) for part in msg.provider_parts]
+                    contents.append({"role": "model", "parts": replayed_parts})
+                    fc_idx = 0
+                    for part in replayed_parts:
+                        if "functionCall" not in part:
+                            continue
+                        fc = part.get("functionCall") or {}
+                        fc_name = str(fc.get("name") or "")
+                        raw_fc_id = fc.get("id")
+                        has_id = bool(raw_fc_id)
+                        mapped_id = (
+                            str(raw_fc_id)
+                            if has_id
+                            else (
+                                msg.tool_calls[fc_idx].id
+                                if fc_idx < len(msg.tool_calls)
+                                else f"gemini_call_{fc_idx}"
+                            )
+                        )
+                        last_fc_order.append(mapped_id)
+                        if fc_name:
+                            id_to_name[mapped_id] = fc_name
+                        upstream_has_id[mapped_id] = has_id
+                        fc_idx += 1
+                else:
+                    parts: list[dict[str, Any]] = []
+                    if msg.content:
+                        parts.append({"text": msg.content})
+                    for tc in msg.tool_calls:
+                        fc_part: dict[str, Any] = {
+                            "functionCall": {"name": tc.name, "args": tc.arguments}
+                        }
+                        if tc.thought_signature:
+                            fc_part["thoughtSignature"] = tc.thought_signature
+                        parts.append(fc_part)
+                        last_fc_order.append(tc.id)
+                        if tc.name:
+                            id_to_name[tc.id] = tc.name
+                        upstream_has_id[tc.id] = False
+                    contents.append({"role": "model", "parts": parts or [{"text": ""}]})
+                i += 1
+                continue
+
+            if msg.role == "tool":
+                j = i
+                while j < len(messages) and messages[j].role == "tool":
+                    j += 1
+                batch = messages[i:j]
+
+                order_rank = {cid: pos for pos, cid in enumerate(last_fc_order)}
+                ordered_batch = sorted(
+                    enumerate(batch),
+                    key=lambda pair: (
+                        order_rank.get(pair[1].tool_call_id or "", len(order_rank)),
+                        pair[0],
+                    ),
                 )
+
+                fn_resp_parts: list[dict[str, Any]] = []
+                for _, tmsg in ordered_batch:
+                    call_id = tmsg.tool_call_id or ""
+                    fn_name = tmsg.name or id_to_name.get(call_id) or call_id or "tool"
+                    resp_obj = _safe_parse_json_dict(tmsg.content) if tmsg.content else {}
+                    if not resp_obj and tmsg.content is not None:
+                        resp_obj = {"output": tmsg.content}
+                    fn_resp: dict[str, Any] = {
+                        "name": fn_name,
+                        "response": resp_obj,
+                    }
+                    if call_id and upstream_has_id.get(call_id, False):
+                        fn_resp["id"] = call_id
+                    fn_resp_parts.append({"functionResponse": fn_resp})
+
+                _append_gemini_user_parts(contents, fn_resp_parts)
+                i = j
+                continue
+
+            i += 1
 
         payload: dict[str, Any] = {"contents": contents}
         if system_parts:
@@ -423,9 +768,14 @@ class GeminiClient(_BaseHTTPClient):
         gen_cfg: dict[str, Any] = {}
         if "temperature" in opts and opts["temperature"] is not None:
             gen_cfg["temperature"] = opts["temperature"]
-        if "max_tokens" in opts and opts["max_tokens"] is not None:
-            gen_cfg["maxOutputTokens"] = opts["max_tokens"]
-        if response_schema is not None:
+        token_limit = (
+            opts.get("max_output_tokens")
+            if opts.get("max_output_tokens") is not None
+            else opts.get("max_tokens")
+        )
+        if token_limit is not None:
+            gen_cfg["maxOutputTokens"] = int(token_limit)
+        if response_schema is not None and not tools:
             gen_cfg["responseMimeType"] = "application/json"
             gen_cfg["responseSchema"] = _sanitize_gemini_schema(
                 response_schema.model_json_schema()
@@ -450,21 +800,31 @@ class GeminiClient(_BaseHTTPClient):
 
         cand = candidates[0]
         parts_out = (cand.get("content") or {}).get("parts") or []
+        preserved_parts = [dict(p) for p in parts_out if isinstance(p, dict)] or None
         text_chunks: list[str] = []
         tool_calls: list[LLMToolCall] = []
 
         for idx, part in enumerate(parts_out):
-            if "text" in part and part["text"] is not None:
-                text_chunks.append(str(part["text"]))
-            elif "functionCall" in part:
+            if not isinstance(part, dict):
+                continue
+            if "functionCall" in part:
                 fc = part["functionCall"] or {}
+                sig = (
+                    part.get("thoughtSignature")
+                    or part.get("thought_signature")
+                    or fc.get("thoughtSignature")
+                    or fc.get("thought_signature")
+                )
                 tool_calls.append(
                     LLMToolCall(
                         id=str(fc.get("id") or f"gemini_call_{idx}"),
                         name=str(fc.get("name") or ""),
                         arguments=_safe_parse_json_dict(fc.get("args")),
+                        thought_signature=str(sig) if sig else None,
                     )
                 )
+            elif "text" in part and part["text"] is not None and part.get("thought") is not True:
+                text_chunks.append(str(part["text"]))
 
         usage_meta = data.get("usageMetadata") or {}
         in_tok = int(usage_meta.get("promptTokenCount") or 0)
@@ -481,7 +841,37 @@ class GeminiClient(_BaseHTTPClient):
                 total_tokens=tot_tok,
             ),
             finish_reason=cand.get("finishReason"),
+            provider_parts=preserved_parts,
         )
+
+
+def _append_anthropic_blocks(
+    converted: list[dict[str, Any]],
+    role: str,
+    blocks: list[dict[str, Any]] | str,
+) -> None:
+    """Append blocks to `converted` while enforcing strict `user`/`assistant` alternation."""
+    if converted and converted[-1]["role"] == role:
+        prev_content = converted[-1]["content"]
+        if isinstance(prev_content, str):
+            existing_list: list[dict[str, Any]] = (
+                [{"type": "text", "text": prev_content}] if prev_content else []
+            )
+        elif isinstance(prev_content, list):
+            existing_list = list(prev_content)
+        else:
+            existing_list = []
+
+        if isinstance(blocks, str):
+            if blocks:
+                existing_list.append({"type": "text", "text": blocks})
+        else:
+            existing_list.extend(blocks)
+
+        converted[-1]["content"] = existing_list or [{"type": "text", "text": ""}]
+        return
+
+    converted.append({"role": role, "content": blocks})
 
 
 class AnthropicClient(_BaseHTTPClient):
@@ -497,11 +887,12 @@ class AnthropicClient(_BaseHTTPClient):
         max_attempts: int = 3,
         retry_wait_initial: float = 0.5,
     ) -> None:
+        resolved_base = (base_url or "").strip() or DEFAULT_ANTHROPIC_BASE_URL
         super().__init__(
             provider="anthropic",
             api_key=api_key,
             model=model,
-            base_url=base_url or DEFAULT_ANTHROPIC_BASE_URL,
+            base_url=resolved_base,
             transport=transport,
             max_attempts=max_attempts,
             retry_wait_initial=retry_wait_initial,
@@ -516,55 +907,94 @@ class AnthropicClient(_BaseHTTPClient):
     ) -> LLMResponse:
         system_parts: list[str] = []
         converted: list[dict[str, Any]] = []
+        last_tool_use_order: list[str] = []
 
-        for msg in messages:
+        i = 0
+        while i < len(messages):
+            msg = messages[i]
             if msg.role == "system":
                 if msg.content:
                     system_parts.append(msg.content)
+                i += 1
                 continue
 
             if msg.role == "user":
-                converted.append({"role": "user", "content": msg.content or ""})
-            elif msg.role == "assistant":
-                blocks: list[dict[str, Any]] = []
-                if msg.content:
-                    blocks.append({"type": "text", "text": msg.content})
-                for tc in msg.tool_calls:
-                    blocks.append(
-                        {
-                            "type": "tool_use",
-                            "id": tc.id,
-                            "name": tc.name,
-                            "input": tc.arguments,
-                        }
-                    )
-                converted.append(
-                    {"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]}
-                )
-            elif msg.role == "tool":
-                tool_result_block = {
-                    "type": "tool_result",
-                    "tool_use_id": msg.tool_call_id or "",
-                    "content": msg.content or "",
-                }
-                if (
-                    converted
-                    and converted[-1]["role"] == "user"
-                    and isinstance(converted[-1]["content"], list)
-                ):
-                    converted[-1]["content"].append(tool_result_block)
-                else:
-                    converted.append({"role": "user", "content": [tool_result_block]})
+                _append_anthropic_blocks(converted, "user", msg.content or "")
+                i += 1
+                continue
 
-        if response_schema is not None:
-            schema_json = json.dumps(response_schema.model_json_schema())
+            if msg.role == "assistant":
+                last_tool_use_order = []
+                if msg.provider_parts:
+                    replayed_blocks = [dict(b) for b in msg.provider_parts]
+                    for b in replayed_blocks:
+                        if b.get("type") == "tool_use" and b.get("id"):
+                            last_tool_use_order.append(str(b["id"]))
+                    _append_anthropic_blocks(converted, "assistant", replayed_blocks)
+                else:
+                    blocks: list[dict[str, Any]] = []
+                    if msg.content:
+                        blocks.append({"type": "text", "text": msg.content})
+                    for tc in msg.tool_calls:
+                        blocks.append(
+                            {
+                                "type": "tool_use",
+                                "id": tc.id,
+                                "name": tc.name,
+                                "input": tc.arguments,
+                            }
+                        )
+                        last_tool_use_order.append(tc.id)
+                    _append_anthropic_blocks(
+                        converted,
+                        "assistant",
+                        blocks or [{"type": "text", "text": ""}],
+                    )
+                i += 1
+                continue
+
+            if msg.role == "tool":
+                j = i
+                while j < len(messages) and messages[j].role == "tool":
+                    j += 1
+                batch = messages[i:j]
+
+                order_rank = {tid: pos for pos, tid in enumerate(last_tool_use_order)}
+                ordered_batch = sorted(
+                    enumerate(batch),
+                    key=lambda pair: (
+                        order_rank.get(pair[1].tool_call_id or "", len(order_rank)),
+                        pair[0],
+                    ),
+                )
+                tool_result_blocks = [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": tmsg.tool_call_id or "",
+                        "content": tmsg.content if tmsg.content is not None else "",
+                    }
+                    for _, tmsg in ordered_batch
+                ]
+                _append_anthropic_blocks(converted, "user", tool_result_blocks)
+                i = j
+                continue
+
+            i += 1
+
+        if response_schema is not None and not tools:
+            schema_json = json.dumps(normalize_tool_schema(response_schema.model_json_schema()))
             system_parts.append(
                 f"Respond strictly with valid JSON matching this schema: {schema_json}"
             )
 
+        token_limit = (
+            opts.get("max_tokens")
+            if opts.get("max_tokens") is not None
+            else opts.get("max_completion_tokens")
+        )
         payload: dict[str, Any] = {
             "model": self.model,
-            "max_tokens": int(opts.get("max_tokens") or 1024),
+            "max_tokens": int(token_limit or 1024),
             "messages": converted,
         }
         if system_parts:
@@ -574,7 +1004,7 @@ class AnthropicClient(_BaseHTTPClient):
                 {
                     "name": t.name,
                     "description": t.description,
-                    "input_schema": t.parameters,
+                    "input_schema": normalize_tool_schema(t.parameters),
                 }
                 for t in tools
             ]
@@ -592,9 +1022,13 @@ class AnthropicClient(_BaseHTTPClient):
             payload=payload,
         )
 
+        raw_blocks = data.get("content") or []
+        preserved_blocks = [dict(b) for b in raw_blocks if isinstance(b, dict)] or None
         text_chunks: list[str] = []
         tool_calls: list[LLMToolCall] = []
-        for block in data.get("content") or []:
+        for block in raw_blocks:
+            if not isinstance(block, dict):
+                continue
             b_type = block.get("type")
             if b_type == "text" and block.get("text") is not None:
                 text_chunks.append(str(block["text"]))
@@ -621,4 +1055,5 @@ class AnthropicClient(_BaseHTTPClient):
                 total_tokens=in_tok + out_tok,
             ),
             finish_reason=data.get("stop_reason"),
+            provider_parts=preserved_blocks,
         )

@@ -18,7 +18,7 @@ from app.agent.schemas import FinalAnswer, JobCard
 from app.agent.tools import ToolExecutionContext, ToolRegistry
 from app.api.profile import ProfileResponse, fetch_profile_for_user
 from app.ingestion.embed import Embedder
-from app.llm.base import LLMClient, LLMMessage, LLMToolCall
+from app.llm.base import LLMClient, LLMInvalidRequestError, LLMMessage, LLMToolCall
 
 _PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
 _SAFE_PROMPT_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
@@ -912,6 +912,9 @@ class AgentOrchestrator:
         total_output_tokens = 0
         last_model = self.llm_client.model
         candidate_text: str | None = None
+        last_provider_parts: list[dict[str, Any]] | None = None
+        last_reasoning_details: list[dict[str, Any]] | None = None
+        auto_search_payload_text: str | None = None
         auto_search_nudged = False
         searchable_query = _is_clearly_searchable_query(cleaned_input)
         prior_search_args = self._fetch_last_search_args()
@@ -919,14 +922,25 @@ class AgentOrchestrator:
         should_auto_search = searchable_query or is_refinement
 
         for _ in range(self.max_iterations):
-            response = await self.llm_client.chat(
-                llm_messages,
-                tools=tool_specs,
-                max_tokens=2048,
-            )
+            try:
+                response = await self.llm_client.chat(
+                    llm_messages,
+                    tools=tool_specs,
+                    max_tokens=2048,
+                )
+            except LLMInvalidRequestError as exc:
+                if exc.error_code != "tool_use_failed":
+                    raise
+                if search_hit_dicts or (not recorded_calls and should_auto_search):
+                    candidate_text = "" if search_hit_dicts else None
+                    break
+                raise
+
             total_input_tokens += response.usage.input_tokens
             total_output_tokens += response.usage.output_tokens
             last_model = response.model
+            last_provider_parts = response.provider_parts
+            last_reasoning_details = response.reasoning_details
 
             if response.tool_calls:
                 llm_messages.append(
@@ -934,6 +948,8 @@ class AgentOrchestrator:
                         role="assistant",
                         content=response.content,
                         tool_calls=response.tool_calls,
+                        provider_parts=response.provider_parts,
+                        reasoning_details=response.reasoning_details,
                     )
                 )
                 for tc in response.tool_calls:
@@ -970,7 +986,12 @@ class AgentOrchestrator:
             if not recorded_calls and should_auto_search and not auto_search_nudged:
                 auto_search_nudged = True
                 llm_messages.append(
-                    LLMMessage(role="assistant", content=response.content or "")
+                    LLMMessage(
+                        role="assistant",
+                        content=response.content or "",
+                        provider_parts=response.provider_parts,
+                        reasoning_details=response.reasoning_details,
+                    )
                 )
                 nudge_msg = (
                     "The user is refining the previous job search. Carry forward the prior "
@@ -1020,14 +1041,7 @@ class AgentOrchestrator:
                     latency_ms=outcome.latency_ms,
                 )
             )
-            llm_messages.append(
-                LLMMessage(
-                    role="tool",
-                    tool_call_id="auto_search_1",
-                    name="search_jobs",
-                    content=json.dumps(outcome.payload, default=str),
-                )
-            )
+            auto_search_payload_text = json.dumps(outcome.payload, default=str)
             candidate_text = None
 
         if candidate_text is None:
@@ -1035,24 +1049,36 @@ class AgentOrchestrator:
                 event="status",
                 data={"stage": "synthesizing", "detail": "Finalizing grounded recommendations..."},
             )
-            llm_messages.append(
-                LLMMessage(
-                    role="user",
-                    content=(
-                        "Provide your FinalAnswer JSON now grounded strictly in the tool "
-                        "outputs returned above. Include the top matching jobs in `jobs`."
-                    ),
+            if auto_search_payload_text is not None:
+                synth_prompt = (
+                    "Retrieved `search_jobs` results (JSON):\n"
+                    f"{auto_search_payload_text}\n\n"
+                    "Provide your FinalAnswer JSON now grounded strictly in the retrieved results "
+                    "above. Include the top matching jobs in `jobs`."
                 )
-            )
-            synth_resp = await self.llm_client.chat(
-                llm_messages,
-                tools=None,
-                max_tokens=2048,
-            )
-            total_input_tokens += synth_resp.usage.input_tokens
-            total_output_tokens += synth_resp.usage.output_tokens
-            last_model = synth_resp.model
-            candidate_text = synth_resp.content or ""
+            else:
+                synth_prompt = (
+                    "Provide your FinalAnswer JSON now grounded strictly in the tool "
+                    "outputs returned above. Include the top matching jobs in `jobs`."
+                )
+            llm_messages.append(LLMMessage(role="user", content=synth_prompt))
+            try:
+                synth_resp = await self.llm_client.chat(
+                    llm_messages,
+                    tools=None,
+                    max_tokens=2048,
+                )
+                total_input_tokens += synth_resp.usage.input_tokens
+                total_output_tokens += synth_resp.usage.output_tokens
+                last_model = synth_resp.model
+                last_provider_parts = synth_resp.provider_parts
+                last_reasoning_details = synth_resp.reasoning_details
+                candidate_text = synth_resp.content or ""
+            except LLMInvalidRequestError as exc:
+                if exc.error_code == "tool_use_failed" and search_hit_dicts:
+                    candidate_text = ""
+                else:
+                    raise
 
         saved_job_ids = self._fetch_saved_job_ids()
         grounded_pool = allowed_job_ids | saved_job_ids
@@ -1073,7 +1099,14 @@ class AgentOrchestrator:
                     "detail": "Verifying grounded job recommendations...",
                 },
             )
-            llm_messages.append(LLMMessage(role="assistant", content=candidate_text))
+            llm_messages.append(
+                LLMMessage(
+                    role="assistant",
+                    content=candidate_text,
+                    provider_parts=last_provider_parts,
+                    reasoning_details=last_reasoning_details,
+                )
+            )
             llm_messages.append(
                 LLMMessage(
                     role="user",
@@ -1085,14 +1118,21 @@ class AgentOrchestrator:
                     ),
                 )
             )
-            retry_resp = await self.llm_client.chat(
-                llm_messages,
-                tools=None,
-                max_tokens=2048,
-            )
+            try:
+                retry_resp = await self.llm_client.chat(
+                    llm_messages,
+                    tools=None,
+                    max_tokens=2048,
+                )
+            except LLMInvalidRequestError as exc:
+                if exc.error_code == "tool_use_failed" and search_hit_dicts:
+                    break
+                raise
             total_input_tokens += retry_resp.usage.input_tokens
             total_output_tokens += retry_resp.usage.output_tokens
             last_model = retry_resp.model
+            last_provider_parts = retry_resp.provider_parts
+            last_reasoning_details = retry_resp.reasoning_details
             candidate_text = retry_resp.content or ""
             final_answer, parsed_partial, validation_error = validate_and_ground_final_answer(
                 candidate_text,

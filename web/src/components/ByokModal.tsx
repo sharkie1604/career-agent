@@ -74,10 +74,20 @@ export function ByokModal({
 
   const selectedMeta = PROVIDER_OPTIONS.find((p) => p.id === provider);
   const requiresKey = selectedMeta?.requiresKey ?? true;
+  const presetModels = selectedMeta?.presetModels ?? [
+    DEFAULT_MODELS_BY_PROVIDER[provider],
+  ];
 
   function handleProviderChange(nextProvider: LlmProvider) {
     setProvider(nextProvider);
     setModel(DEFAULT_MODELS_BY_PROVIDER[nextProvider]);
+    if (
+      initialConfig &&
+      nextProvider !== initialConfig.provider &&
+      apiKey === initialConfig.apiKey
+    ) {
+      setApiKey("");
+    }
     setFeedback(null);
   }
 
@@ -215,6 +225,28 @@ export function ByokModal({
                 autoComplete="off"
                 spellCheck={false}
               />
+              <div className="model-presets" role="group" aria-label="Model presets">
+                {presetModels.map((preset) => {
+                  const isSelected = model.trim() === preset;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      className={
+                        isSelected
+                          ? "model-preset-chip model-preset-chip--active mono"
+                          : "model-preset-chip mono"
+                      }
+                      onClick={() => {
+                        setModel(preset);
+                        setFeedback(null);
+                      }}
+                    >
+                      {preset}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             <div className="field-group">

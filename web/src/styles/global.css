@@ -1614,6 +1614,36 @@ select.field-control option {
   gap: 10px;
 }
 
+.model-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.model-preset-chip {
+  padding: 4px 8px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--ink-secondary);
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.model-preset-chip:hover {
+  color: var(--ink-primary);
+  border-color: var(--border-strong);
+  background-color: var(--bg-elevated);
+}
+
+.model-preset-chip--active {
+  color: var(--accent-primary);
+  border-color: rgba(217, 130, 91, 0.45);
+  background-color: rgba(217, 130, 91, 0.08);
+}
+
 .privacy-callout {
   display: flex;
   align-items: flex-start;

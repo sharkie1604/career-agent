@@ -45,18 +45,24 @@ def get_byok_llm_client(
     x_llm_provider: Annotated[str, Header(alias="X-LLM-Provider")] = "openai",
     x_llm_model: Annotated[str | None, Header(alias="X-LLM-Model")] = None,
     x_llm_api_key: Annotated[str | None, Header(alias="X-LLM-API-Key")] = None,
+    x_llm_base_url: Annotated[str | None, Header(alias="X-LLM-Base-Url")] = None,
     transport: httpx.AsyncBaseTransport | None = Depends(get_llm_transport),  # noqa: B008
 ) -> LLMClient:
     """Build a stateless per-request `LLMClient` from BYOK headers."""
     # Prefer the ContextVar populated by BYOKKeyScrubbingMiddleware (which strips
     # X-LLM-API-Key from scope headers before downstream code or loggers see it).
     api_key = get_byok_api_key() or x_llm_api_key
+    norm_provider = (x_llm_provider or "").strip().lower()
+    # Never forward custom base URLs onto cloud providers so credentials stay
+    # locked to each provider's canonical HTTPS endpoint.
+    safe_base_url = x_llm_base_url if norm_provider == "ollama" else None
 
     try:
         return create_llm_client(
             provider=x_llm_provider,
             api_key=api_key,
             model=x_llm_model,
+            base_url=safe_base_url,
             transport=transport,
         )
     except LLMAuthError as exc:
@@ -89,7 +95,7 @@ async def validate_llm_key(
     try:
         await llm_client.chat(
             [LLMMessage(role="user", content="Reply with ok")],
-            max_tokens=5,
+            max_tokens=64,
         )
     except LLMAuthError as exc:
         return _error_response(status.HTTP_401_UNAUTHORIZED, llm_client, exc)

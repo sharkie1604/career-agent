@@ -30,7 +30,7 @@ from app.api.profile import (
     update_profile_for_user,
 )
 from app.ingestion.embed import Embedder
-from app.llm.base import LLMToolSpec
+from app.llm.base import LLMToolSpec, normalize_tool_schema
 from app.retrieval.models import HardFilters
 from app.retrieval.scoring import get_user_ranking_context, personalized_search
 
@@ -665,12 +665,12 @@ class ToolRegistry:
         return tuple(self._tools.keys())
 
     def get_tool_specs(self) -> list[LLMToolSpec]:
-        """Export `LLMToolSpec` definitions generated from each Pydantic input model."""
+        """Export normalized `LLMToolSpec` definitions generated from each Pydantic input model."""
         return [
             LLMToolSpec(
                 name=tool.name,
                 description=tool.description,
-                parameters=tool.args_model.model_json_schema(),
+                parameters=normalize_tool_schema(tool.args_model.model_json_schema()),
             )
             for tool in self._tools.values()
         ]

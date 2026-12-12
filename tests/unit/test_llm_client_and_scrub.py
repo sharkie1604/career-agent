@@ -61,41 +61,58 @@ def test_factory_routing_defaults_and_errors(monkeypatch: pytest.MonkeyPatch) ->
 
 
 async def test_openai_compatible_tool_calling_and_schema() -> None:
-    """Verify OpenAICompatibleClient formats messages/tools and parses `tool_calls`."""
-    captured: list[dict[str, Any]] = []
+    """Verify OpenAICompatibleClient separates `tools` from `response_format`."""
+    captured: list[tuple[str, dict[str, Any]]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        captured.append(json.loads(request.content.decode("utf-8")))
-        assert request.url == httpx.URL("https://api.groq.com/openai/v1/chat/completions")
-        assert request.headers["Authorization"] == "Bearer gsk_test_secret_123456"
+        captured.append((str(request.url), json.loads(request.content.decode("utf-8"))))
+        if "groq.com" in str(request.url):
+            assert request.headers["Authorization"] == "Bearer gsk_test_secret_123456"
+            return httpx.Response(
+                200,
+                json={
+                    "model": "openai/gpt-oss-120b",
+                    "choices": [
+                        {
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "search_jobs",
+                                            "arguments": '{"query": "python backend"}',
+                                        },
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 12, "total_tokens": 32},
+                },
+            )
+        assert request.headers["Authorization"] == "Bearer sk-openai-test-123456"
         return httpx.Response(
             200,
             json={
-                "model": "llama-3.3-70b-versatile",
+                "model": "gpt-4o-mini",
                 "choices": [
                     {
-                        "finish_reason": "tool_calls",
+                        "finish_reason": "stop",
                         "message": {
                             "role": "assistant",
-                            "content": None,
-                            "tool_calls": [
-                                {
-                                    "id": "call_1",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "search_jobs",
-                                        "arguments": '{"query": "python backend"}',
-                                    },
-                                }
-                            ],
+                            "content": '{"answer": "ok"}',
                         },
                     }
                 ],
-                "usage": {"prompt_tokens": 20, "completion_tokens": 12, "total_tokens": 32},
+                "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
             },
         )
 
-    client = create_llm_client(
+    groq_client = create_llm_client(
         "groq",
         api_key="gsk_test_secret_123456",
         transport=httpx.MockTransport(handler),
@@ -106,7 +123,7 @@ async def test_openai_compatible_tool_calling_and_schema() -> None:
         description="Search active jobs",
         parameters={"type": "object", "properties": {"query": {"type": "string"}}},
     )
-    resp = await client.chat(
+    resp = await groq_client.chat(
         [
             LLMMessage(role="system", content="Be concise."),
             LLMMessage(role="user", content="Find python jobs"),
@@ -117,12 +134,31 @@ async def test_openai_compatible_tool_calling_and_schema() -> None:
     )
 
     assert len(captured) == 1
-    assert captured[0]["tools"][0]["function"]["name"] == "search_jobs"
-    assert captured[0]["response_format"]["type"] == "json_schema"
+    assert captured[0][0] == "https://api.groq.com/openai/v1/chat/completions"
+    assert captured[0][1]["tools"][0]["function"]["name"] == "search_jobs"
+    # Never combine `tools` and `response_format` on the same request.
+    assert "response_format" not in captured[0][1]
     assert resp.tool_calls == [
         LLMToolCall(id="call_1", name="search_jobs", arguments={"query": "python backend"})
     ]
     assert resp.usage.total_tokens == 32
+
+    openai_client = create_llm_client(
+        "openai",
+        api_key="sk-openai-test-123456",
+        transport=httpx.MockTransport(handler),
+        retry_wait_initial=0.0,
+    )
+    schema_resp = await openai_client.chat(
+        [LLMMessage(role="user", content="Say ok")],
+        tools=None,
+        response_schema=_DummyOutput,
+        max_tokens=64,
+    )
+    assert captured[1][1]["response_format"]["type"] == "json_schema"
+    assert captured[1][1]["max_completion_tokens"] == 64
+    assert "max_tokens" not in captured[1][1]
+    assert schema_resp.content == '{"answer": "ok"}'
 
 
 async def test_gemini_client_payload_and_function_call_parsing() -> None:
