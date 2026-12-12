@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from app.llm.base import (
     LLMAuthError,
+    LLMCircuitOpenError,
     LLMClient,
     LLMError,
     LLMInvalidRequestError,
@@ -85,6 +86,7 @@ def get_byok_llm_client(
         401: {"model": ValidateKeyResponse},
         429: {"model": ValidateKeyResponse},
         502: {"model": ValidateKeyResponse},
+        503: {"model": ValidateKeyResponse},
     },
 )
 async def validate_llm_key(
@@ -103,6 +105,13 @@ async def validate_llm_key(
         return _error_response(status.HTTP_400_BAD_REQUEST, llm_client, exc)
     except LLMRateLimitError as exc:
         return _error_response(status.HTTP_429_TOO_MANY_REQUESTS, llm_client, exc)
+    except LLMCircuitOpenError as exc:
+        return _error_response(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            llm_client,
+            exc,
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        )
     except LLMProviderError as exc:
         return _error_response(status.HTTP_502_BAD_GATEWAY, llm_client, exc)
 
@@ -119,6 +128,8 @@ def _error_response(
     status_code: int,
     llm_client: LLMClient,
     exc: LLMError,
+    *,
+    headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     payload = ValidateKeyResponse(
         valid=False,
@@ -127,4 +138,4 @@ def _error_response(
         error_code=exc.error_code,
         detail=scrub_secrets(str(exc)),
     )
-    return JSONResponse(status_code=status_code, content=payload.model_dump())
+    return JSONResponse(status_code=status_code, content=payload.model_dump(), headers=headers)

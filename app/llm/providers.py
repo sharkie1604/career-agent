@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
 from pydantic import BaseModel
-from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait_exponential_jitter
 
 from app.llm.base import (
     LLMAuthError,
+    LLMError,
     LLMInvalidRequestError,
     LLMMessage,
     LLMProviderError,
@@ -23,6 +24,11 @@ from app.llm.base import (
     LLMUsage,
     normalize_tool_schema,
 )
+from app.llm.resilience import (
+    CircuitBreakerRegistry,
+    execute_llm_with_resilience,
+)
+from app.observability.logging import estimate_llm_cost_usd, log_llm_call
 
 OPENAI_COMPATIBLE_BASE_URLS: dict[str, str] = {
     "openai": "https://api.openai.com/v1",
@@ -64,15 +70,6 @@ _GROQ_TOOL_CALL_TAG_RE = re.compile(
     r"<tool_call>\s*(\{.*\})\s*</tool_call>",
     re.DOTALL | re.IGNORECASE,
 )
-
-
-def _is_retryable_exc(exc: BaseException) -> bool:
-    """Retry only transient network/transport errors, 429 rate limits, and 5xx failures."""
-    if isinstance(exc, httpx.TransportError | httpx.TimeoutException | LLMRateLimitError):
-        return True
-    if isinstance(exc, LLMProviderError):
-        return exc.status_code is None or exc.status_code >= 500
-    return False
 
 
 def _extract_error_details(response: httpx.Response) -> tuple[str, str | None, str | None]:
@@ -265,7 +262,7 @@ def _recover_groq_failed_generation(
 
 
 class _BaseHTTPClient:
-    """Shared async HTTP + selective retry scaffolding for BYOK LLM providers."""
+    """Shared async HTTP, circuit breaker, telemetry, and jitter-retry scaffolding."""
 
     def __init__(
         self,
@@ -277,6 +274,7 @@ class _BaseHTTPClient:
         transport: httpx.AsyncBaseTransport | None = None,
         max_attempts: int = 3,
         retry_wait_initial: float = 0.5,
+        circuit_breaker: CircuitBreakerRegistry | None = None,
     ) -> None:
         self.provider = provider
         self._api_key = api_key
@@ -285,6 +283,7 @@ class _BaseHTTPClient:
         self._transport = transport
         self._max_attempts = max(1, max_attempts)
         self._retry_wait_initial = max(0.0, retry_wait_initial)
+        self._circuit_breaker = circuit_breaker
 
     async def _post_json(
         self,
@@ -322,25 +321,50 @@ class _BaseHTTPClient:
         return await self._with_retry(_attempt)
 
     async def _with_retry(self, fn: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
+        return await execute_llm_with_resilience(
+            provider=self.provider,
+            api_key=self._api_key,
+            fn=fn,
+            max_attempts=self._max_attempts,
+            retry_wait_initial=self._retry_wait_initial,
+            circuit_breaker=self._circuit_breaker,
+        )
+
+    async def _run_tracked_chat(
+        self,
+        coro_fn: Callable[[], Awaitable[LLMResponse]],
+    ) -> LLMResponse:
+        t0 = time.perf_counter()
         try:
-            async for attempt in AsyncRetrying(
-                retry=retry_if_exception(_is_retryable_exc),
-                stop=stop_after_attempt(self._max_attempts),
-                wait=wait_exponential_jitter(
-                    multiplier=self._retry_wait_initial,
-                    max=max(self._retry_wait_initial, 6.0),
-                ),
-                reraise=True,
-            ):
-                with attempt:
-                    return await fn()
-        except (httpx.TransportError, httpx.TimeoutException) as exc:
-            raise LLMProviderError(
-                f"{self.provider} network error: {type(exc).__name__}",
+            resp = await coro_fn()
+        except LLMError as exc:
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            log_llm_call(
                 provider=self.provider,
-                extra_secrets=(self._api_key,),
-            ) from exc
-        raise AssertionError("Unreachable retry loop exit")
+                model=self.model,
+                input_tokens=0,
+                output_tokens=0,
+                estimated_cost_usd=0.0,
+                latency_ms=latency_ms,
+                status="error",
+                error_code=exc.error_code,
+            )
+            raise
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        log_llm_call(
+            provider=self.provider,
+            model=resp.model,
+            input_tokens=resp.usage.input_tokens,
+            output_tokens=resp.usage.output_tokens,
+            estimated_cost_usd=estimate_llm_cost_usd(
+                resp.model,
+                resp.usage.input_tokens,
+                resp.usage.output_tokens,
+            ),
+            latency_ms=latency_ms,
+            status="ok",
+        )
+        return resp
 
 
 class OpenAICompatibleClient(_BaseHTTPClient):
@@ -356,6 +380,7 @@ class OpenAICompatibleClient(_BaseHTTPClient):
         transport: httpx.AsyncBaseTransport | None = None,
         max_attempts: int = 3,
         retry_wait_initial: float = 0.5,
+        circuit_breaker: CircuitBreakerRegistry | None = None,
     ) -> None:
         resolved_base = (base_url or "").strip() or OPENAI_COMPATIBLE_BASE_URLS.get(
             provider,
@@ -369,6 +394,7 @@ class OpenAICompatibleClient(_BaseHTTPClient):
             transport=transport,
             max_attempts=max_attempts,
             retry_wait_initial=retry_wait_initial,
+            circuit_breaker=circuit_breaker,
         )
 
     def _format_messages(self, messages: list[LLMMessage]) -> list[dict[str, Any]]:
@@ -426,6 +452,22 @@ class OpenAICompatibleClient(_BaseHTTPClient):
         return formatted_msgs
 
     async def chat(
+        self,
+        messages: list[LLMMessage],
+        tools: list[LLMToolSpec] | None = None,
+        response_schema: type[BaseModel] | None = None,
+        **opts: Any,
+    ) -> LLMResponse:
+        return await self._run_tracked_chat(
+            lambda: self._chat_impl(
+                messages,
+                tools=tools,
+                response_schema=response_schema,
+                **opts,
+            )
+        )
+
+    async def _chat_impl(
         self,
         messages: list[LLMMessage],
         tools: list[LLMToolSpec] | None = None,
@@ -627,6 +669,7 @@ class GeminiClient(_BaseHTTPClient):
         transport: httpx.AsyncBaseTransport | None = None,
         max_attempts: int = 3,
         retry_wait_initial: float = 0.5,
+        circuit_breaker: CircuitBreakerRegistry | None = None,
     ) -> None:
         resolved_base = (base_url or "").strip() or DEFAULT_GEMINI_BASE_URL
         super().__init__(
@@ -637,9 +680,26 @@ class GeminiClient(_BaseHTTPClient):
             transport=transport,
             max_attempts=max_attempts,
             retry_wait_initial=retry_wait_initial,
+            circuit_breaker=circuit_breaker,
         )
 
     async def chat(
+        self,
+        messages: list[LLMMessage],
+        tools: list[LLMToolSpec] | None = None,
+        response_schema: type[BaseModel] | None = None,
+        **opts: Any,
+    ) -> LLMResponse:
+        return await self._run_tracked_chat(
+            lambda: self._chat_impl(
+                messages,
+                tools=tools,
+                response_schema=response_schema,
+                **opts,
+            )
+        )
+
+    async def _chat_impl(
         self,
         messages: list[LLMMessage],
         tools: list[LLMToolSpec] | None = None,
@@ -886,6 +946,7 @@ class AnthropicClient(_BaseHTTPClient):
         transport: httpx.AsyncBaseTransport | None = None,
         max_attempts: int = 3,
         retry_wait_initial: float = 0.5,
+        circuit_breaker: CircuitBreakerRegistry | None = None,
     ) -> None:
         resolved_base = (base_url or "").strip() or DEFAULT_ANTHROPIC_BASE_URL
         super().__init__(
@@ -896,9 +957,26 @@ class AnthropicClient(_BaseHTTPClient):
             transport=transport,
             max_attempts=max_attempts,
             retry_wait_initial=retry_wait_initial,
+            circuit_breaker=circuit_breaker,
         )
 
     async def chat(
+        self,
+        messages: list[LLMMessage],
+        tools: list[LLMToolSpec] | None = None,
+        response_schema: type[BaseModel] | None = None,
+        **opts: Any,
+    ) -> LLMResponse:
+        return await self._run_tracked_chat(
+            lambda: self._chat_impl(
+                messages,
+                tools=tools,
+                response_schema=response_schema,
+                **opts,
+            )
+        )
+
+    async def _chat_impl(
         self,
         messages: list[LLMMessage],
         tools: list[LLMToolSpec] | None = None,

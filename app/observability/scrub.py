@@ -75,26 +75,37 @@ def scrub_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
     return result
 
 
-def _scrub_obj(value: Any, extra_secrets: Iterable[str] = ()) -> Any:
+def scrub_value(value: Any, extra_secrets: Iterable[str] = ()) -> Any:
+    """Recursively redact secrets from strings, sequences, and mappings."""
     if isinstance(value, str):
         return scrub_secrets(value, extra_secrets)
     if isinstance(value, tuple):
-        return tuple(_scrub_obj(item, extra_secrets) for item in value)
+        return tuple(scrub_value(item, extra_secrets) for item in value)
     if isinstance(value, list):
-        return [_scrub_obj(item, extra_secrets) for item in value]
+        return [scrub_value(item, extra_secrets) for item in value]
     if isinstance(value, dict):
-        return {k: _scrub_obj(v, extra_secrets) for k, v in value.items()}
+        return {k: scrub_value(v, extra_secrets) for k, v in value.items()}
     return value
 
 
+_scrub_obj = scrub_value
+
+
 class SecretScrubbingFilter(logging.Filter):
-    """Logging filter that redacts API keys from log messages, args, and tracebacks."""
+    """Logging filter that redacts API keys from log messages, args, extras, and tracebacks."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.msg, str):
             record.msg = scrub_secrets(record.msg)
+        elif isinstance(record.msg, (dict, list, tuple)):
+            record.msg = scrub_value(record.msg)
         if record.args:
-            record.args = _scrub_obj(record.args)
+            record.args = scrub_value(record.args)
+        for key, val in list(record.__dict__.items()):
+            if key in {"msg", "args", "exc_info", "exc_text"} or key.startswith("_"):
+                continue
+            if isinstance(val, (str, dict, list, tuple)):
+                record.__dict__[key] = scrub_value(val)
         if record.exc_text:
             record.exc_text = scrub_secrets(record.exc_text)
         elif record.exc_info:

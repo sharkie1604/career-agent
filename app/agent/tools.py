@@ -31,6 +31,7 @@ from app.api.profile import (
 )
 from app.ingestion.embed import Embedder
 from app.llm.base import LLMToolSpec, normalize_tool_schema
+from app.observability.logging import log_tool_call
 from app.retrieval.models import HardFilters
 from app.retrieval.scoring import get_user_ranking_context, personalized_search
 
@@ -686,10 +687,12 @@ class ToolRegistry:
         tool = self._tools.get(tool_name)
         if tool is None:
             err = f"Unknown tool: {tool_name}"
+            lat = int(round((time.perf_counter() - t0) * 1000.0))
+            log_tool_call(tool_name=tool_name, latency_ms=lat, ok=False, error=err)
             return ToolExecutionOutcome(
                 tool_name=tool_name,
                 payload={"error": err},
-                latency_ms=int(round((time.perf_counter() - t0) * 1000.0)),
+                latency_ms=lat,
                 error=err,
             )
 
@@ -704,27 +707,33 @@ class ToolRegistry:
             validated_args = tool.args_model.model_validate(parsed_raw)
         except (ValueError, json.JSONDecodeError, ValidationError) as exc:
             err = f"Invalid arguments for {tool_name}: {exc}"
+            lat = int(round((time.perf_counter() - t0) * 1000.0))
+            log_tool_call(tool_name=tool_name, latency_ms=lat, ok=False, error=err)
             return ToolExecutionOutcome(
                 tool_name=tool_name,
                 payload={"error": err},
-                latency_ms=int(round((time.perf_counter() - t0) * 1000.0)),
+                latency_ms=lat,
                 error=err,
             )
 
         try:
             payload, referenced_ids = tool.handler(validated_args, ctx)
+            lat = int(round((time.perf_counter() - t0) * 1000.0))
+            log_tool_call(tool_name=tool_name, latency_ms=lat, ok=True)
             return ToolExecutionOutcome(
                 tool_name=tool_name,
                 payload=payload,
-                latency_ms=int(round((time.perf_counter() - t0) * 1000.0)),
+                latency_ms=lat,
                 error=None,
                 referenced_job_ids=referenced_ids,
             )
         except ToolExecutionError as exc:
             err = str(exc)
+            lat = int(round((time.perf_counter() - t0) * 1000.0))
+            log_tool_call(tool_name=tool_name, latency_ms=lat, ok=False, error=err)
             return ToolExecutionOutcome(
                 tool_name=tool_name,
                 payload={"error": err},
-                latency_ms=int(round((time.perf_counter() - t0) * 1000.0)),
+                latency_ms=lat,
                 error=err,
             )

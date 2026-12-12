@@ -55,7 +55,7 @@ class GreenhouseAdapter:
 
     @retry(
         stop=stop_after_attempt(3),
-        wait=wait_exponential_jitter(initial=1.0, max=10.0),
+        wait=wait_exponential_jitter(multiplier=0.5, max=8.0, jitter=0.5),
         retry=retry_if_exception(_is_retryable_error),
         reraise=True,
     )

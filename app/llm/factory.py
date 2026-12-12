@@ -7,6 +7,7 @@ import httpx
 from app.config import get_settings
 from app.llm.base import LLMAuthError, LLMClient, LLMInvalidRequestError
 from app.llm.providers import AnthropicClient, GeminiClient, OpenAICompatibleClient
+from app.llm.resilience import CircuitBreakerRegistry
 
 DEFAULT_MODELS_BY_PROVIDER: dict[str, str] = {
     "openai": "gpt-4o-mini",
@@ -41,6 +42,7 @@ def create_llm_client(
     transport: httpx.AsyncBaseTransport | None = None,
     max_attempts: int = 3,
     retry_wait_initial: float = 0.5,
+    circuit_breaker: CircuitBreakerRegistry | None = None,
 ) -> LLMClient:
     """Instantiate a stateless `LLMClient` for the requested provider and credentials."""
     norm_provider = (provider or "").strip().lower()
@@ -86,6 +88,7 @@ def create_llm_client(
             transport=transport,
             max_attempts=max_attempts,
             retry_wait_initial=retry_wait_initial,
+            circuit_breaker=circuit_breaker,
         )
     if norm_provider == "anthropic":
         return AnthropicClient(
@@ -95,6 +98,7 @@ def create_llm_client(
             transport=transport,
             max_attempts=max_attempts,
             retry_wait_initial=retry_wait_initial,
+            circuit_breaker=circuit_breaker,
         )
     return OpenAICompatibleClient(
         provider=norm_provider,
@@ -104,4 +108,5 @@ def create_llm_client(
         transport=transport,
         max_attempts=max_attempts,
         retry_wait_initial=retry_wait_initial,
+        circuit_breaker=circuit_breaker,
     )

@@ -20,7 +20,7 @@ from app.api.deps import get_current_user, get_embedder
 from app.api.llm import get_byok_llm_client
 from app.db.session import get_db
 from app.ingestion.embed import Embedder
-from app.llm.base import LLMClient, LLMError
+from app.llm.base import LLMCircuitOpenError, LLMClient, LLMError
 from app.models.user import MessageFeedbackRecord, MessageRole, UserRecord
 from app.observability.scrub import scrub_secrets
 
@@ -254,6 +254,18 @@ async def send_conversation_message(
             async for event in orchestrator.run_turn(payload.message):
                 yield event.to_sse_frame()
             db.commit()
+        except LLMCircuitOpenError as exc:
+            db.rollback()
+            err_event = SSEEvent(
+                event="error",
+                data={
+                    "error_code": exc.error_code,
+                    "provider": exc.provider,
+                    "retry_after": exc.retry_after_seconds,
+                    "detail": scrub_secrets(str(exc)),
+                },
+            )
+            yield err_event.to_sse_frame()
         except LLMError as exc:
             db.rollback()
             err_event = SSEEvent(

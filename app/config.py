@@ -1,9 +1,9 @@
 """Application configuration loaded and validated via pydantic-settings."""
 
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -25,6 +25,33 @@ class Settings(BaseSettings):
     # Environment & logging
     env: Literal["development", "staging", "production", "test"] = "development"
     log_level: str = "INFO"
+
+    # Rate limiting, request limits, CORS & health freshness
+    rate_limit_enabled: bool = True
+    rate_limit_ip_per_minute: int = Field(default=120, ge=1)
+    rate_limit_user_chat_per_minute: int = Field(default=20, ge=1)
+    rate_limit_user_chat_per_day: int = Field(default=200, ge=1)
+    max_request_body_bytes: int = Field(default=1_048_576, ge=1024)
+    health_index_stale_hours: int = Field(default=24, ge=1)
+    cors_allowed_origins: list[str] = Field(
+        default_factory=lambda: [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        ]
+    )
+
+    @field_validator("cors_allowed_origins", mode="before")
+    @classmethod
+    def _parse_and_validate_origins(cls, value: Any) -> list[str]:
+        if isinstance(value, str):
+            origins = [item.strip() for item in value.split(",") if item.strip()]
+        elif isinstance(value, list):
+            origins = [str(item).strip() for item in value if str(item).strip()]
+        else:
+            raise ValueError("cors_allowed_origins must be a list of origin URLs")
+        if "*" in origins:
+            raise ValueError("Wildcard '*' cannot be used with allow_credentials=True")
+        return origins
 
     # PostgreSQL 16 + pgvector
     postgres_db: str = "careeragent"

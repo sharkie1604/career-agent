@@ -281,6 +281,22 @@ class LLMProviderError(LLMError):
     error_code: str = "provider_error"
 
 
+class LLMCircuitOpenError(LLMError):
+    """Raised when a provider circuit breaker is OPEN after repeated upstream failures."""
+
+    error_code: str = "circuit_open"
+
+    def __init__(self, *, provider: str, retry_after_seconds: int) -> None:
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
+        super().__init__(
+            f"{provider} is temporarily unavailable due to repeated upstream failures. "
+            f"Please retry in {self.retry_after_seconds}s or switch providers in API Settings.",
+            provider=provider,
+            status_code=503,
+            error_code="circuit_open",
+        )
+
+
 class LLMClient(Protocol):
     """Per-request BYOK chat completion interface."""
 

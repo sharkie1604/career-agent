@@ -16,9 +16,14 @@ export interface SessionState {
 }
 
 export interface HealthResponse {
-  status: "ok" | "degraded";
+  status: "ok" | "degraded" | "unhealthy";
   db: "connected" | "unreachable";
   env: string;
+  index_stale?: boolean;
+  last_successful_ingestion_at?: string | null;
+  index_age_hours?: number | null;
+  active_jobs?: number;
+  embedded_jobs?: number;
 }
 
 export interface ValidateKeyResponse {

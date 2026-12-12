@@ -93,16 +93,30 @@ export async function streamConversationTurn(
 
   if (!response.ok) {
     let detail = `Request failed (${response.status})`;
+    let errorCode =
+      response.status === 401
+        ? "auth_error"
+        : response.status === 429
+          ? "rate_limited"
+          : response.status === 413
+            ? "payload_too_large"
+            : "http_error";
     try {
-      const errBody = (await response.json()) as { detail?: string };
+      const errBody = (await response.json()) as {
+        detail?: string;
+        error_code?: string;
+      };
       if (typeof errBody.detail === "string" && errBody.detail) {
         detail = errBody.detail;
+      }
+      if (typeof errBody.error_code === "string" && errBody.error_code) {
+        errorCode = errBody.error_code;
       }
     } catch {
       // Keep status fallback if non-JSON error body returned.
     }
     handlers.onError({
-      error_code: response.status === 401 ? "auth_error" : "http_error",
+      error_code: errorCode,
       detail,
       http_status: response.status,
     });

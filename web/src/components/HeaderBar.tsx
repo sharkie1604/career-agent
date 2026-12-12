@@ -36,6 +36,7 @@ export function HeaderBar({
   onRequestReset,
 }: HeaderBarProps) {
   const isHealthy = health?.status === "ok" && health?.db === "connected";
+  const isStale = health?.status === "degraded" && health?.db === "connected";
   const isChecking = !health && !healthError;
   const hasKey = hasUsableByokConfig(byokConfig);
 
@@ -43,13 +44,17 @@ export function HeaderBar({
     ? "health-dot health-dot--checking"
     : isHealthy
       ? "health-dot health-dot--ok"
-      : "health-dot health-dot--degraded";
+      : isStale
+        ? "health-dot health-dot--stale"
+        : "health-dot health-dot--degraded";
 
   const healthLabel = isChecking
     ? "CHECKING"
     : isHealthy
       ? "INDEX LIVE"
-      : "INDEX OFFLINE";
+      : isStale
+        ? "INDEX STALE"
+        : "INDEX OFFLINE";
 
   return (
     <header className="header-bar">
@@ -103,7 +108,15 @@ export function HeaderBar({
             className="health-pill"
             title={
               health
-                ? `API ${health.status} · DB ${health.db} (${health.env})`
+                ? `API ${health.status} · DB ${health.db} (${health.env})${
+                    typeof health.active_jobs === "number"
+                      ? ` · ${health.active_jobs} active jobs`
+                      : ""
+                  }${
+                    typeof health.index_age_hours === "number"
+                      ? ` · index age ${health.index_age_hours}h`
+                      : ""
+                  }`
                 : "Checking backend index status"
             }
           >

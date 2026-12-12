@@ -19,6 +19,8 @@ from app.agent.tools import ToolExecutionContext, ToolRegistry
 from app.api.profile import ProfileResponse, fetch_profile_for_user
 from app.ingestion.embed import Embedder
 from app.llm.base import LLMClient, LLMInvalidRequestError, LLMMessage, LLMToolCall
+from app.observability.logging import estimate_llm_cost_usd, log_agent_turn
+from app.observability.scrub import scrub_secrets, scrub_value
 
 _PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
 _SAFE_PROMPT_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
@@ -736,6 +738,9 @@ class AgentOrchestrator:
         )
 
         for idx, call in enumerate(recorded_calls):
+            safe_args = scrub_value(call.arguments)
+            safe_result = scrub_value(call.result)
+            safe_error = scrub_secrets(call.error) if call.error is not None else None
             self.conn.execute(
                 text(
                     """
@@ -756,9 +761,9 @@ class AgentOrchestrator:
                 {
                     "message_id": str(assistant_msg_id),
                     "tool_name": call.tool_name,
-                    "arguments": json.dumps(call.arguments, default=str),
-                    "result": json.dumps(call.result, default=str),
-                    "error": call.error,
+                    "arguments": json.dumps(safe_args, default=str),
+                    "result": json.dumps(safe_result, default=str),
+                    "error": safe_error,
                     "latency_ms": call.latency_ms,
                     "user_created_at": user_created_at,
                     "offset_secs": 0.001 * (idx + 1),
@@ -1197,6 +1202,21 @@ class AgentOrchestrator:
             input_tokens=total_input_tokens,
             output_tokens=total_output_tokens,
             latency_ms=latency_ms,
+        )
+        log_agent_turn(
+            provider=self.llm_client.provider,
+            model=last_model,
+            prompt_version=self.prompt_version,
+            input_tokens=total_input_tokens,
+            output_tokens=total_output_tokens,
+            estimated_cost_usd=estimate_llm_cost_usd(
+                last_model,
+                total_input_tokens,
+                total_output_tokens,
+            ),
+            latency_ms=float(latency_ms),
+            tool_calls_count=len(recorded_calls),
+            status="ok",
         )
 
         yield SSEEvent(

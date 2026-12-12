@@ -187,6 +187,10 @@ html.chat-locked #root {
   background-color: var(--status-danger);
 }
 
+.health-dot--stale {
+  background-color: var(--status-warning);
+}
+
 .health-dot--checking {
   background-color: var(--status-warning);
 }
