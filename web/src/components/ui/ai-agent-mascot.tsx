@@ -929,10 +929,13 @@ export function FrogMascot({
   if (status) shownStatus.current = status;
   const shimmer = state === "thinking" || state === "working";
   const font = clamp(size * 0.11, 12, 36);
-  const wrap: CSSProperties = { width: size, maxWidth: "100%" };
+  const wrap: CSSProperties = { width: size, minWidth: 0, maxWidth: "100%" };
 
   return (
-    <div className={`inline-flex flex-col items-center ${className}`} style={wrap}>
+    <div
+      className={`inline-flex min-w-0 max-w-full flex-col items-center overflow-hidden ${className}`}
+      style={wrap}
+    >
       <style>{PILL_CSS}</style>
       {failed ? (
         <svg viewBox="0 0 200 200" role="img" aria-label={name} style={{ width: "100%", height: "auto" }}>
@@ -955,25 +958,31 @@ export function FrogMascot({
       {showTag && (
         <div
           aria-hidden="true"
-          className="frog-mascot-pill relative z-10 flex flex-col items-center"
+          className="frog-mascot-pill relative z-10 flex min-w-0 max-w-full flex-col items-center overflow-hidden"
           style={{
             marginTop: -size * 0.16,
             borderRadius: font * 0.62,
             padding: `${font * 0.42}px ${font * 0.85}px`,
-            minWidth: font * 4.2,
+            minWidth: 0,
+            maxWidth: "100%",
+            boxSizing: "border-box",
           }}
         >
-          <span className="block font-medium" style={{ fontSize: font, lineHeight: 1.2, letterSpacing: "-0.01em" }}>
+          <span
+            className="block max-w-full overflow-hidden text-ellipsis whitespace-nowrap font-medium"
+            style={{ fontSize: font, lineHeight: 1.2, letterSpacing: "-0.01em" }}
+          >
             {name}
           </span>
           <div
-            className="grid transition-[grid-template-rows,opacity] duration-300 ease-out"
+            className="grid w-full min-w-0 max-w-full grid-cols-[minmax(0,1fr)] transition-[grid-template-rows,opacity] duration-300 ease-out"
             style={{ gridTemplateRows: status ? "1fr" : "0fr", opacity: status ? 1 : 0 }}
           >
-            <div className="overflow-hidden">
+            <div className="min-w-0 max-w-full overflow-hidden">
               <span
-                className={`frog-mascot-status block whitespace-nowrap text-center ${shimmer ? "frog-mascot-shimmer" : ""}`}
+                className={`frog-mascot-status block w-full min-w-0 max-w-full overflow-hidden text-ellipsis whitespace-nowrap text-center ${shimmer ? "frog-mascot-shimmer" : ""}`}
                 style={{ fontSize: font * 0.84, lineHeight: 1.3, paddingTop: font * 0.12 }}
+                title={shownStatus.current ?? undefined}
               >
                 {shownStatus.current}
               </span>

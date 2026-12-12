@@ -471,8 +471,15 @@ export function ChatWorkspace({
             followPointer
             statusLabels={{
               idle: "Standing by",
-              thinking: streamStatus?.detail || "Thinking…",
-              working: streamStatus?.detail || "Searching index…",
+              thinking: "Thinking…",
+              working:
+                streamStatus?.stage === "searching"
+                  ? "Searching jobs…"
+                  : streamStatus?.stage === "synthesizing"
+                    ? "Synthesizing…"
+                    : streamStatus?.stage === "verifying"
+                      ? "Verifying…"
+                      : "Searching index…",
               done: "Grounded & ready",
               limit: !hasKey ? "API key needed" : "Check API settings",
             }}

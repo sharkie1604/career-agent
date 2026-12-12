@@ -416,6 +416,10 @@ html.chat-locked #root {
 }
 
 .hero-mascot-col {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1049,7 +1053,11 @@ html.chat-locked #root {
 
 .rail-mascot-stage {
   flex: 1;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
   min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1063,6 +1071,10 @@ html.chat-locked #root {
 
 .rail-context-card {
   flex-shrink: 0;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   padding: 14px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-hairline);
@@ -1109,9 +1121,12 @@ html.chat-locked #root {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .rail-stat-key {
+  flex-shrink: 0;
   font-family: var(--font-mono);
   font-size: 10px;
   letter-spacing: 0.12em;
@@ -1119,6 +1134,7 @@ html.chat-locked #root {
 }
 
 .rail-stat-val {
+  min-width: 0;
   font-size: 11.5px;
   color: var(--ink-secondary);
   text-align: right;
